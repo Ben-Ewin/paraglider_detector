@@ -1,0 +1,20 @@
+__pycache__/
+*.pyc
+.venv/
+
+# training output (big, and reproducible from a dataset version): copy the chosen best.pt to models/
+runs/
+# camera frames, log.csv, extracted timelapse frames, monitor.out
+data/
+
+# weights: only the deployed model is tracked (19 MB; the Pi gets it with git clone).
+# yolo11s.pt etc. are the pretrained starting points that Ultralytics downloads on its own.
+*.pt
+!models/best.pt
+# NCNN / ONNX exports are regenerated from best.pt on the machine that uses them
+models/*_ncnn_model/
+*.onnx
+
+# secrets never go in the repo (the SMTP password lives in an env var / /etc/paraglider-detector.env)
+*.env
+.env*

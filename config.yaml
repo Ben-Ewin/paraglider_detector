@@ -1,0 +1,83 @@
+# Model
+weights: models/best.pt     # copy runs/paraglider/weights/best.pt here after training
+imgsz: 1024                 # must match (or be close to) the training imgsz
+floor: 0.10                 # model returns every box above this; the real cut-off is `thresholds`
+device: null                # null = auto (cuda > cpu); or "cpu", "cuda:0"
+
+# Decision: an image is positive if ANY listed class has a box >= its threshold.
+# Only the classes listed here can start a session. To also alert on hang gliders, add a line
+#   Hang glider: 0.45
+# (it is logged either way via log_classes, so replay.py can show what it would have done first).
+thresholds:                 # keys must match the dataset's class names exactly (case and spaces)
+  Paraglider: 0.45
+log_classes: [Paraglider, Hang glider]   # max confidence of these is logged every frame
+
+# Sessions, per camera. A session STARTS (one "spotted" email) when min_hits positive frames arrive
+# within hit_window_minutes - they need not be consecutive, gliders drift in and out of view, while a
+# bird or plane rarely shows up twice that close together. It ENDS (one "session over" email) after
+# session_end_minutes with no positive frame, or when the active hours end.
+min_hits: 2
+hit_window_minutes: 10
+session_end_minutes: 45
+
+# Only fetch and run the model during these local hours (null = around the clock).
+# Any open session gets its "session over" email when they end.
+active_hours: "05:00-21:00"
+
+# Cameras (from http://220.233.64.34/window/cameras.html - each updates about once a minute).
+# Optional per camera:  thresholds: {Paraglider: 0.6}  (replaces the global dict)
+#                       min_hits: 3, hit_window_minutes: 15
+#                       enabled: false   (skipped by the monitor; --camera <id> still selects it)
+cameras:
+  - id: merewether          # site page: "Dudley view North" (Dudley => North => Merewether)
+    name: Merewether
+    url: http://220.233.64.34/camera/4k1251.jpg
+  - id: dudley              # site page: "Dudley view East"
+    name: Dudley
+    url: http://220.233.64.34/camera/4k1241.jpg
+  - id: dudley_west         # site page: "Dudley view North West". Unlikely to ever see gliders: not monitored,
+    name: Dudley West       # but collect its frames as negatives:  --collect-only --camera dudley_west
+    url: http://220.233.64.34/camera/HD1261.jpg
+    enabled: false
+  - id: strzelecki          # pole-mounted, often knocked by wind; frames usually have a pink hue.
+    name: Strzelecki        # No per-camera filter yet (see README "Open decisions")
+    url: http://220.233.64.34/camera/4k131.jpg
+
+# Polling. Unchanged images cost a "304 Not Modified" (no download), so polling faster than the
+# cameras update (~60 s) is cheap and means a new frame is never missed.
+interval: 30                # seconds between polls of all cameras
+fetch_timeout: 20
+stale_warn_after: 10        # warn if a camera serves no new image for this many polls
+
+# Storage
+data_dir: data/feed         # log.csv + frames/ (see below)
+# Saved frames: frames/<kind>/<camera>/YYYY-MM-DD/. Every new frame is one of three kinds:
+#   hits         counted toward a session (a class over its `thresholds` value)
+#   near_misses  not a hit, but some log_classes class scored >= near_miss_conf (birds, boats, hang
+#                gliders, faint gliders: the most useful frames for retraining)
+#   negatives    everything else (empty sky; ~130 MB per camera per day if all are saved)
+# save: whether new frames of that kind are written. keep_days: day folders older than this are
+# deleted (checked hourly), whether or not that kind is still being saved; null = keep forever.
+# This whole section is re-read on every poll: no restart needed. Lowering keep_days deletes the older
+# folders straight away, so copy out anything you want to keep first.
+# (--collect-only saves every frame to frames/collected/ instead, and never deletes anything.)
+frames:
+  near_miss_conf: 0.20
+  hits:        {save: true,  keep_days: 30}
+  near_misses: {save: true,  keep_days: 14}
+  negatives:   {save: false, keep_days: 3}
+
+# Email. Off until you fill this in. The password is NOT stored here: set it in the environment
+# variable named by password_env before starting the monitor, e.g.
+#   export PARAGLIDER_SMTP_PASSWORD='your app password'
+# For Gmail, use an App Password (Google account > Security > 2-Step Verification > App passwords).
+# Check it works with:  python -m paraglider_detector.monitor --test-email
+email:
+  enabled: true
+  smtp_host: smtp.gmail.com
+  smtp_port: 587            # 587 = STARTTLS, 465 = SSL
+  username: "paraglider099@gmail.com"              # the account you send from, e.g. your Gmail address
+  password_env: PARAGLIDER_SMTP_PASSWORD   # the NAME of the environment variable holding the password - not the password
+  sender: ""                # defaults to username
+  recipients: ["r4th3rb3h1k1ng@gmail.com"]            # e.g. [you@example.com]
+  attach_frame: true        # attach the frame with the detections boxed to the "spotted" email

@@ -1,0 +1,294 @@
+# Paraglider detector
+
+A YOLO model wrapped in a modular chain: image in → `{"detected": true/false, ...}` out.
+It detects two classes, `Paraglider` and `Hang glider`. These must match the class names in nu-marine-annotate exactly, including case and the space.
+
+```
+Fetch → Load → SkipIfUnchanged → Detect (YOLO, every box ≥ floor) → Decide (per-class thresholds)
+                                                                          │
+                     monitor.py:  SessionTrigger (per camera) → email on session start / end + log.csv + frames
+```
+
+## Setup
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install --upgrade pip
+pip install torch torchvision ...    # see "Installing PyTorch" below - do this BEFORE requirements.txt
+pip install -r requirements.txt      # ultralytics, pyyaml, pillow, numpy
+python -m unittest discover -s tests # runs without a model
+```
+
+`models/best.pt` (the deployed model) is tracked in git, so a fresh clone can run the monitor straight away.
+`runs/` (training output), `data/` (frames, logs) and pretrained weights such as `yolo11s.pt` are not.
+
+### Installing PyTorch
+
+Install `torch` and `torchvision` yourself first: if `pip install -r requirements.txt` pulls them in via
+Ultralytics, you may get the wrong build (e.g. CPU-only on a PC with an NVIDIA GPU).
+
+| Machine | Command |
+|---|---|
+| PC with an NVIDIA GPU (training, fast monitoring) | `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124` |
+| PC without a GPU | `pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu` |
+| Raspberry Pi (64-bit OS) | `pip install torch torchvision` (PyPI's ARM wheels are CPU-only, which is all a Pi can use) |
+
+For the GPU line, `cu124` must be a CUDA version your NVIDIA driver supports: `nvidia-smi` shows the highest one
+(top right). Newer drivers can use newer builds (`cu126`, `cu128`...); the selector on
+https://pytorch.org/get-started/locally/ gives the exact command. Check it worked:
+
+```bash
+python -c "import torch; print(torch.__version__, 'GPU' if torch.cuda.is_available() else 'CPU only')"
+```
+
+The monitor picks the GPU automatically when there is one (`device: null` in config.yaml) and otherwise uses the
+CPU, so the same config.yaml works on both.
+
+### Timezone
+
+`active_hours`, the times in emails, `log.csv` and the frame folder dates all use the machine's **local time**.
+Make sure it is set to the cameras' timezone (a fresh Raspberry Pi is often on UTC, which would shift the
+05:00-21:00 window by 10-11 hours):
+
+```bash
+timedatectl                                          # "Time zone:" line, and "System clock synchronized: yes"
+sudo timedatectl set-timezone Australia/Sydney       # NSW, daylight saving handled automatically
+```
+
+Restart the monitor after changing it.
+
+## 1. Annotate (in ../nu-marine-annotate)
+
+`python app.py` → create a project with classes `Paraglider` / `Hang glider` → upload images →
+Auto-label (Grounding DINO) → Review → add to Dataset (70/20/10) → **Versions → Generate** (task `detect`).
+Recommended version settings: resize *Fit (black edges) in 1024×1024* (not Stretch 640), no 90° rotate.
+Add hard negatives (birds, kites, skydivers, balloons, empty sky) and mark them Null (**N**).
+
+## 2. Train
+
+```bash
+python train.py ../nu-marine-annotate/versions/<project>-v1/data.yaml --install   # → models/best.pt
+```
+
+## 3. Pick thresholds
+
+```bash
+python evaluate.py ../nu-marine-annotate/versions/<project>-v1/data.yaml --split test
+```
+
+It prints precision / recall per threshold for the yes/no answer. Put the chosen values in `config.yaml → thresholds`.
+
+## 4. Run
+
+```bash
+python -m paraglider_detector photo.jpg folder/           # one JSON line per image
+```
+
+```python
+from paraglider_detector import build_detector
+detector = build_detector()
+detector.run("photo.jpg").result
+# {"detected": True, "count": 1, "max_conf": {"Paraglider": 0.83, "Hang glider": 0.0}, "detections": [...]}
+```
+
+## 5. Live feed (4 cameras)
+
+The cameras are listed in `config.yaml → cameras`. They come from
+http://220.233.64.34/window/cameras.html, which serves one JPEG per camera that updates about once a minute.
+
+| id | Site page name | Notes |
+|---|---|---|
+| `merewether` | Dudley view North (⇒ Merewether) | |
+| `dudley` | Dudley view East | |
+| `strzelecki` | Strzelecki Lookout | Pole-mounted and often knocked by wind; usually has a pink hue |
+| `dudley_west` | Dudley view North West | Unlikely ever to see gliders. `enabled: false`, so it is not monitored, but `--collect-only` still saves its frames to use as negatives |
+
+Gliders appear at a different but consistent distance from each of the three monitored cameras. The model still
+uses **one class per object type** (`Paraglider`, `Hang glider`), not one per camera. Per-camera differences go in
+per-camera settings (`thresholds`, `min_hits`, `hit_window_minutes`, and later perhaps tiling or `imgsz`). When building the dataset:
+- include gliders from every camera, so the model sees every apparent size;
+- label plenty of empty frames (**Null**) from every camera, especially pink Strzelecki frames, so the model
+  can't learn "pink = paraglider";
+- import each camera's frames as separate batches, so results can be checked per camera.
+
+```bash
+python -m paraglider_detector.monitor                          # all enabled cameras (not dudley_west)
+python -m paraglider_detector.monitor --camera strzelecki       # just one (repeatable)
+python -m paraglider_detector.monitor --collect-only            # no model needed: save new frames from ALL cameras
+python -m paraglider_detector.monitor --source folder:some/frames --interval 0   # dry run on saved images
+python -m paraglider_detector.monitor --test-email              # send one sample email and exit
+python -m paraglider_detector.monitor --ignore-hours            # run around the clock
+```
+
+- **Each camera is independent.** It has its own fetcher, stale check, session and (optionally) its own
+  `thresholds` / `min_hits` / `hit_window_minutes`, so a hit on one camera never counts toward another. All
+  cameras share one loaded model.
+- **Fetching:** uses a conditional GET (ETag / Last-Modified). An unchanged image costs a 304 with no download,
+  so the default 30 s poll never misses a new frame. A truncated JPEG (camera mid-upload), a network error or a
+  non-image response is logged as `error` and skipped.
+- **Which classes count:** only the classes listed under `thresholds` (currently just `Paraglider: 0.45`).
+  `Hang glider` is still logged every frame (`log_classes`), so to add it later: check what it would have done
+  with `python replay.py --threshold Paraglider=0.45 --threshold "Hang glider=0.45"`, then add
+  `Hang glider: 0.45` under `thresholds`. No code changes needed.
+- **Sessions:** a session *starts* when `min_hits` (2) positive frames arrive within `hit_window_minutes` (10)
+  from the same camera. They need not be consecutive: gliders drift in and out of view, while a bird or plane
+  rarely shows up twice that close together. While it lasts, nothing more is sent. It *ends* after
+  `session_end_minutes` (45) with no positive frame, or when the active hours end. Unchanged images and errors
+  don't count as hits or misses, but a session still ends if a camera goes quiet. A warning is logged if a
+  camera serves nothing new for `stale_warn_after` polls.
+- **Active hours:** `active_hours: "05:00-21:00"` (local time). Outside them nothing is fetched or run; an open
+  session gets its "session over" email at 21:00. `null` or `--ignore-hours` runs around the clock.
+- **Email:** one "Paragliders spotted at <camera>" email when a session starts (with the frame attached, boxes
+  drawn) and one "Session over" email when it ends. Fill in `config.yaml → email`, put the SMTP password in the
+  environment (`export PARAGLIDER_SMTP_PASSWORD=...`; for Gmail an App Password), set `enabled: true` and check
+  with `--test-email`. With email off, events are only logged. The `email:` section is re-read before every email,
+  so recipients etc. can be changed without restarting (a broken edit is ignored, with a warning in the log).
+  Change what happens in `paraglider_detector/notify.py`.
+- **Log:** `data/feed/log.csv` gets one row per new frame, with a `camera` column and each class's max confidence,
+  plus a `session_start` / `session_end` row per event. The log is small (well under 1 MB a day) and is kept.
+- **Saved frames** (`config.yaml → frames:`). Every new frame is one of three kinds, each with its own switch and
+  retention, saved under `data/feed/frames/<kind>/<camera>/<date>/`:
+
+  | kind | what | default |
+  |---|---|---|
+  | `hits` | counted toward a session (a class over its `thresholds` value) | saved, kept 30 days |
+  | `near_misses` | not a hit, but some logged class scored ≥ `near_miss_conf` (0.20): birds, boats, hang gliders, faint gliders | saved, kept 14 days |
+  | `negatives` | everything else (empty sky, about 130 MB per camera per day) | not saved, kept 3 days |
+
+  `save` decides whether new frames of that kind are written; `keep_days` deletes that kind's day folders older
+  than that (checked hourly, whether or not the kind is still being saved; `null` = keep forever). The whole
+  section is **re-read on every poll**, so it needs no restart: e.g. set `negatives: {save: true, ...}` for a
+  few days to collect empty frames for training, then back to `false`. Lowering `keep_days` deletes the older
+  folders within a minute, so copy out anything you want to keep first. A broken edit is ignored (with a warning)
+  and the previous settings stay. Only the cameras the monitor is watching are cleaned up; `--collect-only`
+  saves every frame to `frames/collected/` and never deletes anything.
+- **Re-tune without re-running the model** (simulated per camera, using the frame times in the log):
+
+  ```bash
+  python replay.py                                  # every session that would have been emailed
+  python replay.py --sweep                          # threshold x min_hits -> number of sessions
+  python replay.py --camera merewether --threshold Paraglider=0.55 --min-hits 3 --window 15 --end-after 60
+  ```
+
+- **Improve the model:** import `data/feed/frames/<kind>/<camera>/<date>/` into nu-marine-annotate, one folder per
+  camera and day (`near_misses` first: they are what the model gets wrong), with "Every Nth image" to thin out
+  negatives. Label with Label Assist using `models/best.pt`, then retrain.
+
+## Running on a Raspberry Pi
+
+The same code runs on a Pi; only the setup differs. It uses the CPU: about 0.2 s per 4K frame on a laptop CPU,
+so expect roughly 1-2 s on a Pi 5 and 3-5 s on a Pi 4. That is plenty, since each camera only updates about once
+a minute.
+
+**Hardware:** Raspberry Pi 5 (4 GB or more) recommended, a Pi 4 (4 GB+) also works. Use a heatsink/fan (it runs
+the model all day) and a good power supply. With the default `frames:` settings (negatives not saved) the frames stay
+small, so an SD card is fine; if you save negatives for long, use a USB SSD.
+
+1. **Flash** *Raspberry Pi OS Lite (64-bit)* with Raspberry Pi Imager. In its settings set the hostname, your
+   username, Wi-Fi, and enable SSH. The 32-bit OS will not work (no PyTorch for it).
+2. **Timezone and updates** (see [Timezone](#timezone)):
+
+   ```bash
+   sudo timedatectl set-timezone Australia/Sydney
+   sudo apt update && sudo apt full-upgrade -y
+   sudo apt install -y git python3-venv libgl1 libglib2.0-0     # libgl1/libglib: needed by OpenCV (Ultralytics)
+   ```
+
+3. **Clone the private repo.** The Pi needs its own key to read it: create one and add it to the GitHub repo
+   under *Settings → Deploy keys* (read-only):
+
+   ```bash
+   ssh-keygen -t ed25519 -C "paraglider-pi" -N "" -f ~/.ssh/id_ed25519
+   cat ~/.ssh/id_ed25519.pub                       # paste into GitHub → repo → Settings → Deploy keys
+   git clone git@github.com:<you>/<repo>.git ~/paraglider-detector
+   cd ~/paraglider-detector
+   ```
+
+4. **Python environment** (see [Installing PyTorch](#installing-pytorch); the torch download is large):
+
+   ```bash
+   python3 -m venv .venv && source .venv/bin/activate
+   pip install --upgrade pip
+   pip install torch torchvision
+   pip install -r requirements.txt
+   python -m unittest discover -s tests
+   ```
+
+5. **Try it by hand** before installing the service. `--max-ticks 2` polls every camera twice and exits;
+   `--ignore-hours` lets it run outside 05:00-21:00:
+
+   ```bash
+   read -rsp "App password: " PARAGLIDER_SMTP_PASSWORD && export PARAGLIDER_SMTP_PASSWORD; echo
+   python -m paraglider_detector.monitor --test-email
+   python -m paraglider_detector.monitor --max-ticks 2 --ignore-hours
+   ```
+
+6. **Install the service**, so it starts at boot and restarts if it crashes. The script asks for the SMTP password
+   once and stores it in `/etc/paraglider-detector.env`, readable only by root:
+
+   ```bash
+   bash deploy/install-service.sh
+   ```
+
+**Day to day** (the log goes to the systemd journal instead of `data/monitor.out`):
+
+```bash
+sudo systemctl status paraglider-detector         # is it running?
+journalctl -u paraglider-detector -f              # follow the log (Ctrl-C to stop following)
+journalctl -u paraglider-detector --since today   # today's log
+git pull && sudo systemctl restart paraglider-detector    # update code / model
+sudo systemctl restart paraglider-detector        # after editing config.yaml (except email: and frames:, which apply live)
+sudo systemctl stop paraglider-detector           # stop; `disable` too to stop it starting at boot
+sudoedit /etc/paraglider-detector.env             # change the SMTP password, then restart
+```
+
+Edits to `config.yaml` on the Pi make `git pull` complain if the same file changed in the repo. Either make
+config changes on your PC and push them, or `git stash && git pull && git stash pop` on the Pi.
+
+Restarting during a flying session forgets that session (no "session over" email, and a second "spotted" email
+if gliders are still up), so restart when nothing is flying or after 21:00.
+
+**Optional, faster:** export the model to NCNN (an ARM-optimised format) on the Pi and point `weights:` at the
+folder it creates. No code change, roughly 2-3× faster, but check its detections against `best.pt` with
+`python -m paraglider_detector <some frames>` first:
+
+```bash
+yolo export model=models/best.pt format=ncnn imgsz=1024      # -> models/best_ncnn_model/
+```
+
+## Open decisions
+
+### Tiled (overlapping-crop) training and inference: decide after looking at the data
+
+The camera frames are large (3840×2160 for `merewether` / `dudley`, 3279×1845 for `dudley_west` /
+`strzelecki`). A wing about 11 m across, roughly 1 km away, is probably only 20–50 px wide. At `imgsz: 1024` the
+model shrinks each frame by about 3.5×, which leaves the wing at about 5–15 px. That is at or below what YOLO
+detects reliably.
+
+**To decide:** collect frames with `--collect-only`, find some with gliders in them, and measure how many pixels
+wide the gliders are in the full-resolution image.
+
+| Typical glider width in the full frame | What to do |
+|---|---|
+| ≳ 60 px | Probably fine as is. Train and run at `imgsz` 1024–1280 |
+| ~30–60 px | Try `imgsz: 1920` (slower, more GPU memory) before tiling |
+| ≲ 30 px | Tile: split each frame into overlapping crops (e.g. 1280 px, ~20% overlap), run the model on each crop, and merge the boxes (NMS) |
+
+If tiling is needed, both sides must match:
+
+- **Inference:** a `TiledDetect` stage replaces `Detect` in `build_detector()`. Nothing else in the chain changes.
+- **Training:** a script that cuts the exported dataset version into the same crop size, splitting or dropping
+  boxes that cross crop edges and keeping some empty crops as negatives. Train with `imgsz` equal to the crop size.
+
+### Per-camera settings for `strzelecki`: not yet
+
+`strzelecki` is mounted on a pole and is often knocked out of position by wind (it was when this was written), so
+its view and framing change. Don't set a fixed ignore region, crop or per-camera threshold for it yet. Revisit
+once it's back in position and there are enough frames to see how it usually looks. Until then, review its
+detections in `log.csv` / `replay.py --camera strzelecki` separately from the other cameras.
+
+## Adding a stage
+
+A stage is any callable `stage(ctx) -> ctx` (see `paraglider_detector/chain.py`). Call `ctx.halt("reason")` to
+stop the chain early. Add it in `build_detector()`. Ideas: an ignore-region mask over a launch site, or SAHI
+tiling for very small gliders.

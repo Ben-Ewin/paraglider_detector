@@ -1,0 +1,6 @@
+# Install torch FIRST from https://pytorch.org with the right CUDA build (or CPU), then:
+ultralytics>=8.3
+pyyaml
+pillow
+numpy
+# FetchURL uses only the standard library (urllib)

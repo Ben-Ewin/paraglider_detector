@@ -1,0 +1,33 @@
+# systemd unit for the live monitor. Don't copy this by hand: deploy/install-service.sh fills in
+# @USER@ and @DIR@ and installs it as /etc/systemd/system/paraglider-detector.service.
+#
+#   sudo systemctl status paraglider-detector       # running?
+#   journalctl -u paraglider-detector -f             # live log (replaces data/monitor.out)
+#   sudo systemctl restart paraglider-detector       # after git pull or editing config.yaml
+#   sudo systemctl stop paraglider-detector          # stop (also: disable, to not start at boot)
+
+[Unit]
+Description=Paraglider detector (webcam monitor)
+# wait for the network and for the clock to be set (a Pi has no battery-backed clock, and
+# active_hours / email times / frame folders all use the local time)
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+# keep retrying forever instead of giving up after a few quick failures
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@DIR@
+# PARAGLIDER_SMTP_PASSWORD=... lives here (root-only, chmod 600), not in config.yaml or the repo
+EnvironmentFile=/etc/paraglider-detector.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart="@DIR@/.venv/bin/python" -m paraglider_detector.monitor
+Restart=always
+RestartSec=30
+# a single 4K frame through YOLO on a Pi takes a moment; give it time to finish on stop
+TimeoutStopSec=30
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
