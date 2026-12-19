@@ -2,7 +2,7 @@
 
     python replay.py                                     # config.yaml settings (per camera)
     python replay.py --camera strzelecki --threshold Paraglider=0.5 --min-hits 3
-    python replay.py --threshold Paraglider=0.45 --threshold "Hang glider=0.45"   # what adding hang gliders would do
+    python replay.py --threshold Paraglider=0.60 --threshold "Hang glider=0.45"   # what adding hang gliders would do
     python replay.py --sweep                             # per camera: threshold x min_hits -> sessions
 
 Each camera is simulated with its own SessionTrigger, exactly as the monitor does, using the frame

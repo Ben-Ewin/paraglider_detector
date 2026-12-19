@@ -31,7 +31,7 @@ Ultralytics, you may get the wrong build (e.g. CPU-only on a PC with an NVIDIA G
 |---|---|
 | PC with an NVIDIA GPU (training, fast monitoring) | `pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124` |
 | PC without a GPU | `pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu` |
-| Raspberry Pi (64-bit OS) | `pip install torch torchvision` (PyPI's ARM wheels are CPU-only, which is all a Pi can use) |
+| Raspberry Pi (64-bit OS) | `pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu` (a Pi can only use the CPU. Plain `pip install torch` now pulls in CUDA packages on ARM64: gigabytes that are no use on a Pi and can fill its RAM-backed `/tmp`, failing with "No space left on device") |
 
 For the GPU line, `cu124` must be a CUDA version your NVIDIA driver supports: `nvidia-smi` shows the highest one
 (top right). Newer drivers can use newer builds (`cu126`, `cu128`...); the selector on
@@ -126,9 +126,9 @@ python -m paraglider_detector.monitor --ignore-hours            # run around the
 - **Fetching:** uses a conditional GET (ETag / Last-Modified). An unchanged image costs a 304 with no download,
   so the default 30 s poll never misses a new frame. A truncated JPEG (camera mid-upload), a network error or a
   non-image response is logged as `error` and skipped.
-- **Which classes count:** only the classes listed under `thresholds` (currently just `Paraglider: 0.45`).
+- **Which classes count:** only the classes listed under `thresholds` (currently just `Paraglider: 0.60`).
   `Hang glider` is still logged every frame (`log_classes`), so to add it later: check what it would have done
-  with `python replay.py --threshold Paraglider=0.45 --threshold "Hang glider=0.45"`, then add
+  with `python replay.py --threshold Paraglider=0.60 --threshold "Hang glider=0.45"`, then add
   `Hang glider: 0.45` under `thresholds`. No code changes needed.
 - **Sessions:** a session *starts* when `min_hits` (2) positive frames arrive within `hit_window_minutes` (10)
   from the same camera. They need not be consecutive: gliders drift in and out of view, while a bird or plane
@@ -211,6 +211,9 @@ small, so an SD card is fine; if you save negatives for long, use a USB SSD.
    sudo apt install -y git python3-venv libgl1 libglib2.0-0 ffmpeg   # libgl1/libglib: OpenCV; ffmpeg: review videos
    ```
 
+   On Pi OS based on Debian 13 (trixie), `libglib2.0-0` is called `libglib2.0-0t64`: use that name if apt can't
+   find it.
+
 3. **Clone the private repo.** The Pi needs its own key to read it: create one and add it to the GitHub repo
    under *Settings → Deploy keys* (read-only):
 
@@ -226,7 +229,7 @@ small, so an SD card is fine; if you save negatives for long, use a USB SSD.
    ```bash
    python3 -m venv .venv && source .venv/bin/activate
    pip install --upgrade pip
-   pip install torch torchvision
+   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu   # CPU-only build
    pip install -r requirements.txt
    python -m unittest discover -s tests
    ```

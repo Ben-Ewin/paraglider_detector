@@ -166,7 +166,7 @@ class TestConfig(unittest.TestCase):
 
     def test_shipped_config_loads(self):
         cfg = load_config()
-        self.assertEqual(cfg.thresholds, {"Paraglider": 0.45})               # paraglider-only for now
+        self.assertEqual(cfg.thresholds, {"Paraglider": 0.60})             # paraglider-only for now
         self.assertIn("Hang glider", cfg.log_classes)                        # ... but hang gliders are still logged
         self.assertEqual((cfg.min_hits, cfg.hit_window_minutes, cfg.active_hours), (2, 10, "05:00-21:00"))
         self.assertTrue(30 <= cfg.session_end_minutes <= 60)
