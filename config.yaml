@@ -90,5 +90,5 @@ email:
   username: "paraglider099@gmail.com"              # the account you send from, e.g. your Gmail address
   password_env: PARAGLIDER_SMTP_PASSWORD   # the NAME of the environment variable holding the password - not the password
   sender: ""                # defaults to username
-  recipients: ["r4th3rb3h1k1ng@gmail.com"]            # e.g. [you@example.com]
+  recipients: ["r4th3rb3h1k1ng@gmail.com", "changed.dave@pm.me", "saxon.c@outlook.com"]            # e.g. [you@example.com]
   attach_frame: true        # attach the frame with the detections boxed to the "spotted" email
