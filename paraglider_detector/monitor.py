@@ -32,6 +32,7 @@ import json
 import logging
 import shutil
 import signal
+import threading
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -40,7 +41,8 @@ from typing import Callable
 
 from . import build_detector, load_config, make_detect
 from .chain import Chain, Context
-from .config import FRAME_KINDS, Camera, Config, in_hours, load_frames, next_start
+from . import video
+from .config import FRAME_KINDS, Camera, Config, in_hours, load_live, next_start
 from .notify import Notifier, SessionEvent, check_email_config, send, build_message
 from .trigger import Session, SessionTrigger
 
@@ -88,7 +90,10 @@ class Monitor:
         self.sleep = sleep
         self.paused = False
         self.next_prune = 0.0
-        self._frames_error = ""
+        self._settings_error = ""
+        # first video check 5 min after start (a quick dry run / test never starts a build), then hourly
+        self.next_video = clock() + 300
+        self.video_thread: threading.Thread | None = None
         self.data_dir = cfg.path(cfg.data_dir)
         self.log_path = self.data_dir / "log.csv"
         self.fields = (["time", "camera", "status", "image_hash", "last_modified", "detected", "in_session", "hits"]
@@ -138,23 +143,67 @@ class Monitor:
         out.write_bytes(ctx.image_bytes)
         return str(out.relative_to(self.data_dir))
 
-    def refresh_frames(self) -> None:
-        """Re-read the `frames:` section of config.yaml (every poll), so edits apply without a restart.
-        A broken edit (bad yaml, a typo) is reported once and the last good settings are kept."""
+    def refresh_settings(self) -> None:
+        """Re-read the `frames:` and `videos:` sections of config.yaml (every poll), so edits apply without a
+        restart. A broken edit (bad yaml, a typo) is reported once and the last good settings are kept."""
         if self.cfg.source is None:
             return
         try:
-            new = load_frames(self.cfg.source)
+            frames, videos = load_live(self.cfg.source)
         except Exception as e:  # noqa: BLE001
-            if str(e) != self._frames_error:
-                log.warning("frames settings not reloaded (%s); keeping the previous ones", e)
-                self._frames_error = str(e)
+            if str(e) != self._settings_error:
+                log.warning("frames/videos settings not reloaded (%s); keeping the previous ones", e)
+                self._settings_error = str(e)
             return
-        self._frames_error = ""
-        if new != self.cfg.frames:
-            log.info("frames settings changed: %s", describe_frames(new))
-            self.cfg.frames = new
+        self._settings_error = ""
+        if frames != self.cfg.frames:
+            log.info("frames settings changed: %s", describe_frames(frames))
+            self.cfg.frames = frames
             self.next_prune = 0.0                   # apply new keep_days now, not in up to an hour
+        if videos != self.cfg.videos:
+            log.info("videos settings changed: %s", describe_videos(videos))
+            self.cfg.videos = videos
+            self.next_video = 0.0
+
+    def maintain_videos(self) -> threading.Thread | None:
+        """Hourly (and right after a settings change or when the active hours end): delete videos older than
+        videos.keep_days and, if videos.enabled, build every missing / out-of-date daily video in a
+        background thread, so polling carries on. Today's video is only built once monitoring has paused
+        for the night (or tomorrow, when running around the clock). Returns the thread, if one was started."""
+        now = self.clock()
+        if self.collect_only or now < self.next_video:
+            return None
+        if self.video_thread is not None and self.video_thread.is_alive():
+            return None                             # still busy: look again next poll
+        self.next_video = now + 3600
+        cams = [w.camera for w in self.workers]
+        today = datetime.fromtimestamp(now)
+        removed = video.prune(self.cfg, cams, today)
+        if removed:
+            log.info("deleted %d video(s) older than %d days", len(removed), self.cfg.videos.keep_days)
+        if not self.cfg.videos.enabled:
+            return None
+        todo = video.pending(self.cfg, cams, today, include_today=self.paused)
+        if not todo:
+            return None
+
+        def work():
+            for cam, date in todo:
+                try:
+                    video.build(self.cfg, cam, date)
+                except Exception:  # noqa: BLE001 - a failed video must never kill the monitor
+                    log.exception("[%s] video for %s failed", cam.id, date)
+
+        log.info("building %d video(s) in the background: %s", len(todo),
+                 ", ".join(f"{c.id} {d}" for c, d in todo))
+        self.video_thread = threading.Thread(target=work, name="videos", daemon=True)
+        self.video_thread.start()
+        return self.video_thread
+
+    def housekeeping(self) -> None:
+        self.refresh_settings()
+        self.prune_frames()
+        self.maintain_videos()
 
     def prune_frames(self) -> list[Path]:
         """Delete day folders older than each kind's keep_days, for this monitor's cameras only.
@@ -277,8 +326,7 @@ class Monitor:
 
     def tick(self) -> bool:
         """Poll every camera once. Returns False when every source is exhausted (folder replay)."""
-        self.refresh_frames()
-        self.prune_frames()
+        self.housekeeping()
         for w in self.workers:
             if not w.exhausted:
                 self.poll(w)
@@ -297,6 +345,7 @@ class Monitor:
         if not self.paused:
             self.paused = True
             self.close_sessions(f"monitoring stopped for the night at {now:%H:%M}")
+            self.next_video = 0.0                   # the day is over: build today's videos now
             log.info("outside active hours (%s): paused until %s", self.cfg.active_hours,
                      next_start(now, self.hours).strftime("%Y-%m-%d %H:%M"))
         return False
@@ -307,6 +356,7 @@ class Monitor:
         n = 0
         while max_ticks is None or n < max_ticks:
             if not self.active_now():
+                self.housekeeping()                 # settings, clean-up and videos still run at night
                 now = datetime.fromtimestamp(self.clock())
                 self.sleep(max(1.0, min(60.0, (next_start(now, self.hours) - now).total_seconds())))
                 start = time.monotonic()
@@ -326,6 +376,10 @@ def describe_frames(f) -> str:
         r = f.rule(kind)
         return f"{kind} {'saved' if r.save else 'not saved'}, kept {f'{r.keep_days} d' if r.keep_days else 'forever'}"
     return "; ".join(one(k) for k in FRAME_KINDS) + f" (near miss >= {f.near_miss_conf:g})"
+
+
+def describe_videos(v) -> str:
+    return (f"{'on' if v.enabled else 'off'}, kept {f'{v.keep_days} d' if v.keep_days else 'forever'}")
 
 
 def build_workers(cfg: Config, collect_only: bool = False, detect=None) -> list[CameraWorker]:
@@ -407,6 +461,7 @@ def main(argv=None) -> None:
     use_schedule = not (args.ignore_hours or args.source)
     if not args.collect_only:
         log.info("frames: %s", describe_frames(cfg.frames))
+        log.info("videos: %s", describe_videos(cfg.videos))
     log.info("polling %d camera(s) every %ss%s, %s, email %s", len(workers), cfg.interval,
              " (collect only, no model)" if args.collect_only else "",
              f"active {cfg.active_hours}" if use_schedule and cfg.active_hours else "around the clock",

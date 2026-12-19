@@ -65,7 +65,18 @@ frames:
   near_miss_conf: 0.20
   hits:        {save: true,  keep_days: 30}
   near_misses: {save: true,  keep_days: 14}
-  negatives:   {save: false, keep_days: 3}
+  negatives:   {save: true, keep_days: 3}
+
+# Daily review video per camera: data_dir/videos/<camera>/YYYY-MM-DD.mp4. Every saved frame of the day
+# (so it depends on `frames:` above) scaled down, with the model's boxes coloured by class (thick and
+# labelled = over its threshold), the score of each, and insets of the top 3 boxes cut from the full-
+# resolution frame. Built in the background when the active hours end (missed days are caught up within
+# the hour). Make one by hand any time, e.g. today so far:  python -m paraglider_detector.video
+# enabled: build new videos. keep_days: delete videos older than this (null = keep forever).
+# Re-read on every poll: no restart needed.
+videos:
+  enabled: true
+  keep_days: 14
 
 # Email. Off until you fill this in. The password is NOT stored here: set it in the environment
 # variable named by password_env before starting the monitor, e.g.

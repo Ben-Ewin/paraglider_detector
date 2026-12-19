@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from paraglider_detector import build_detector  # noqa: E402
 from paraglider_detector.chain import Chain, Context  # noqa: E402
 from paraglider_detector import notify as notify_mod  # noqa: E402
-from paraglider_detector.config import (Camera, Config, EmailConfig, FrameRule, FramesConfig,  # noqa: E402
+from paraglider_detector.config import (Camera, Config, EmailConfig, FrameRule, FramesConfig, VideosConfig,  # noqa: E402
                                         in_hours, load_config, next_start, parse_cameras, parse_frames,
                                         parse_hours)
 from paraglider_detector.monitor import CameraWorker, Monitor, build_workers  # noqa: E402
@@ -284,7 +284,8 @@ class MonitorTestBase(unittest.TestCase):
 
     def cfg(self, **kw):
         return Config(thresholds=THRESH, interval=0, data_dir=str(self.tmp / "out"),
-                      **{"frames": FramesConfig(near_miss_conf=0.25), **kw})
+                      **{"frames": FramesConfig(near_miss_conf=0.25),
+                         "videos": VideosConfig(enabled=False), **kw})    # video tests turn them on
 
     def worker(self, cfg, cam_id, folder, table, min_hits=None, thresholds=None, times=None):
         cam = Camera(id=cam_id, url="", thresholds=thresholds, min_hits=min_hits)
@@ -359,7 +360,10 @@ class TestMonitor(MonitorTestBase):
         times = {"f1": t0, "f2": t0 + 60, "f3": t0 + 600, "f4": t0 + 600 + 45 * 60, "f5": t0 + 3600, "f6": t0 + 3660}
         cfg = self.cfg(min_hits=2, hit_window_minutes=10, session_end_minutes=45)
         events = []
-        self.monitor(cfg, [self.worker(cfg, "cam", frames, table, times=times)], events).run()
+        # clock pinned to the last frame: otherwise the end-of-replay check uses today's date, and the
+        # second session "ends" too whenever the test runs more than 45 min after these frame times
+        self.monitor(cfg, [self.worker(cfg, "cam", frames, table, times=times)], events,
+                     clock=lambda: t0 + 3660).run()
         self.assertEqual([e.kind for e in events], ["start", "end", "start"])
         end = events[1]
         self.assertEqual((end.session.started, end.session.last_seen, end.session.hits), (t0, t0 + 600, 3))
@@ -464,14 +468,14 @@ class TestMonitor(MonitorTestBase):
         now[0] += 600
         self.assertEqual(pruned(), [])                                                   # at most hourly ...
         write(hits_days=5, neg_save="true")                                              # edited while running
-        mon.refresh_frames()
+        mon.refresh_settings()
         self.assertTrue(cfg.frames.negatives.save)
         self.assertEqual(pruned(), ["hits/2026-12-01", "hits/2026-12-10"])              # ... but at once on a change
         src.write_text("frames: {hits: {save: maybe}}\n")                                # bad edit: keep the last good
-        mon.refresh_frames()
+        mon.refresh_settings()
         self.assertEqual(cfg.frames.hits.keep_days, 5)
         write(hits_days="null", near_days="null")                                       # keep forever
-        mon.refresh_frames()
+        mon.refresh_settings()
         now[0] += 365 * 86400
         self.assertEqual(pruned(), ["negatives/2026-12-18"])
         self.assertTrue((frames / "hits" / "cam" / "2026-12-18").exists())
@@ -486,6 +490,69 @@ class TestMonitor(MonitorTestBase):
         with self.assertRaisesRegex(ValueError, "frames:"):
             from paraglider_detector.config import _check_keys
             _check_keys({"save_frames": "all"}, Config, "x")
+
+    def test_daily_video(self):
+        from paraglider_detector import video
+        import cv2
+        cfg = self.cfg(frames=FramesConfig(near_miss_conf=0.25, negatives=FrameRule(True, 3)))
+        w = self.worker(cfg, "cam", self.frames, self.table)
+        self.monitor(cfg, [w], []).run()
+        date = datetime.now().strftime("%Y-%m-%d")
+        out = video.build(cfg, w.camera, date)
+        self.assertEqual(out, cfg.path(cfg.data_dir) / "videos" / "cam" / f"{date}.mp4")
+        cap = cv2.VideoCapture(str(out))
+        n, size = 0, None
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            n, size = n + 1, frame.shape
+        self.assertEqual(n, 5)                                   # 7 frames - 1 stale - 1 error
+        self.assertEqual(size, (video.CANVAS_H, video.CANVAS_W, 3))
+        self.assertFalse(list(out.parent.glob("*.partial")))
+        self.assertIsNone(video.build(cfg, w.camera, "2001-01-01"))   # no frames that day: no video
+
+    def test_videos_pending_prune_and_background_build(self):
+        from paraglider_detector import video
+        src = self.tmp / "config.yaml"
+        src.write_text("videos: {enabled: true, keep_days: 14}\n")
+        cfg = self.cfg(source=src, frames=FramesConfig(negatives=FrameRule(True, 3)))
+        w = self.worker(cfg, "cam", self.frames, self.table)
+        now = [datetime.now().timestamp()]
+        mon = self.monitor(cfg, [w], [], clock=lambda: now[0])
+        mon.run()                                                # frames for today
+        today = datetime.now().strftime("%Y-%m-%d")
+        old = cfg.path(cfg.data_dir) / "videos" / "cam" / "2000-01-01.mp4"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"x")
+        mon.refresh_settings()
+        self.assertTrue(cfg.videos.enabled)
+        self.assertIsNone(mon.maintain_videos())                 # not in the first 5 minutes
+        self.assertTrue(old.exists())
+        mon.next_video = 0
+        self.assertIsNone(mon.maintain_videos())                 # today isn't finished: nothing to build
+        self.assertFalse(old.exists())                           # ... but the old video was pruned
+        self.assertEqual(video.pending(cfg, [w.camera], datetime.now(), include_today=True), [(w.camera, today)])
+        mon.paused, mon.next_video = True, 0                     # night: build today's in the background
+        t = mon.maintain_videos()
+        t.join(60)
+        self.assertTrue(video.video_path(cfg, "cam", today).exists())
+        self.assertEqual(video.pending(cfg, [w.camera], datetime.now(), include_today=True), [])  # up to date
+        src.write_text("videos: {enabled: false, keep_days: 14}\n")   # switched off while running
+        mon.refresh_settings()
+        self.assertFalse(cfg.videos.enabled)
+        self.assertEqual(mon.next_video, 0)                      # a change is acted on at the next poll
+        src.write_text("videos: {enabled: maybe}\n")             # bad edit: keep the last good settings
+        mon.refresh_settings()
+        self.assertFalse(cfg.videos.enabled)
+
+    def test_videos_config_checks(self):
+        from paraglider_detector.config import VideosConfig, parse_videos
+        self.assertEqual(parse_videos(None, "x"), VideosConfig(True, 14))
+        self.assertEqual(parse_videos({"keep_days": None}, "x"), VideosConfig(True, None))
+        for bad in ({"enabled": "yes"}, {"keep_days": 0}, {"keep": 3}, True):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_videos(bad, "x")
 
     def test_collect_only(self):
         cfg = self.cfg()

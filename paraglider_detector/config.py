@@ -58,6 +58,13 @@ class FramesConfig:
 
 
 @dataclass
+class VideosConfig:
+    """Daily review video per camera (boxes, scores, insets). Re-read from config.yaml on every poll."""
+    enabled: bool = True
+    keep_days: int | None = 14         # delete videos older than this; None = keep forever
+
+
+@dataclass
 class Config:
     weights: str = "models/best.pt"
     imgsz: int = 1024
@@ -75,6 +82,7 @@ class Config:
     stale_warn_after: int = 10        # warn when a camera has served no new image for this many polls
     data_dir: str = "data/feed"       # frames + log.csv are written here
     frames: FramesConfig = field(default_factory=FramesConfig)   # what to save + how long; re-read live
+    videos: VideosConfig = field(default_factory=VideosConfig)   # daily review videos; re-read live
     email: EmailConfig = field(default_factory=EmailConfig)
     source: Path | None = field(default=None, repr=False)   # the file this was loaded from (not a yaml key)
 
@@ -167,6 +175,7 @@ def load_config(path: str | Path | None = None) -> Config:
     raw["cameras"] = parse_cameras(raw.get("cameras"))
     raw["email"] = parse_email(raw.get("email"), str(path))
     raw["frames"] = parse_frames(raw.get("frames"), str(path))
+    raw["videos"] = parse_videos(raw.get("videos"), str(path))
     cfg = Config(**raw, source=path.resolve() if path.exists() else None)
     cfg.hours()                      # validate active_hours early
     return cfg
@@ -203,6 +212,28 @@ def parse_frames(raw, where: str) -> FramesConfig:
             raise ValueError(f"{here}: save {save!r} must be true or false")
         setattr(out, kind, FrameRule(save, _keep_days(r.get("keep_days", default.keep_days), here)))
     return out
+
+
+def parse_videos(raw, where: str) -> VideosConfig:
+    raw = raw or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where}: videos must look like {{enabled: true, keep_days: 14}}")
+    _check_keys(raw, VideosConfig, f"{where}: videos")
+    out = VideosConfig()
+    if "enabled" in raw:
+        if not isinstance(raw["enabled"], bool):
+            raise ValueError(f"{where}: videos.enabled {raw['enabled']!r} must be true or false")
+        out.enabled = raw["enabled"]
+    if "keep_days" in raw:
+        out.keep_days = _keep_days(raw["keep_days"], f"{where}: videos")
+    return out
+
+
+def load_live(path: str | Path) -> tuple[FramesConfig, VideosConfig]:
+    """The frames and videos sections of a config file, read fresh (the monitor re-reads them every poll)."""
+    path = Path(path)
+    raw = yaml.safe_load(path.read_text()) or {}
+    return parse_frames(raw.get("frames"), str(path)), parse_videos(raw.get("videos"), str(path))
 
 
 def load_frames(path: str | Path) -> FramesConfig:

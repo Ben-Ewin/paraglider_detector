@@ -162,6 +162,23 @@ python -m paraglider_detector.monitor --ignore-hours            # run around the
   folders within a minute, so copy out anything you want to keep first. A broken edit is ignored (with a warning)
   and the previous settings stay. Only the cameras the monitor is watching are cleaned up; `--collect-only`
   saves every frame to `frames/collected/` and never deletes anything.
+- **Daily review videos** (`config.yaml → videos:`): one MP4 per camera per day,
+  `data/feed/videos/<camera>/<date>.mp4`, to see at a glance how the detector behaved. Each saved frame is shown
+  scaled down to 1280×720 with every box the model found, coloured by class (green Paraglider, orange Hang
+  glider), thick and labelled `1:0.84` when over its threshold, thin when below. On the right are insets of the
+  top three boxes, cut from the full-resolution frame at 1:1. A header shows the time, `HIT`, and
+  `IN SESSION hits n`. 8 frames per second, so a full day (about 500 frames per camera) plays in about a minute.
+  Built from `log.csv` and the saved frames (no model re-run), so only saved frames appear: with negatives off,
+  the video jumps from one hit or near miss to the next. The monitor builds each day's videos in the background
+  once the active hours end, and catches up on any missed day within the hour. `enabled` and `keep_days` are
+  re-read on every poll like `frames:`. Make one by hand at any time (e.g. today so far):
+
+  ```bash
+  python -m paraglider_detector.video                                   # today, every enabled camera
+  python -m paraglider_detector.video --date 2026-12-19 --camera merewether
+  ```
+
+  Uses `ffmpeg` (H.264, plays anywhere) when it's installed, otherwise OpenCV's MP4 encoder (plays in VLC).
 - **Re-tune without re-running the model** (simulated per camera, using the frame times in the log):
 
   ```bash
@@ -191,7 +208,7 @@ small, so an SD card is fine; if you save negatives for long, use a USB SSD.
    ```bash
    sudo timedatectl set-timezone Australia/Sydney
    sudo apt update && sudo apt full-upgrade -y
-   sudo apt install -y git python3-venv libgl1 libglib2.0-0     # libgl1/libglib: needed by OpenCV (Ultralytics)
+   sudo apt install -y git python3-venv libgl1 libglib2.0-0 ffmpeg   # libgl1/libglib: OpenCV; ffmpeg: review videos
    ```
 
 3. **Clone the private repo.** The Pi needs its own key to read it: create one and add it to the GitHub repo
@@ -237,7 +254,7 @@ sudo systemctl status paraglider-detector         # is it running?
 journalctl -u paraglider-detector -f              # follow the log (Ctrl-C to stop following)
 journalctl -u paraglider-detector --since today   # today's log
 git pull && sudo systemctl restart paraglider-detector    # update code / model
-sudo systemctl restart paraglider-detector        # after editing config.yaml (except email: and frames:, which apply live)
+sudo systemctl restart paraglider-detector        # after editing config.yaml (except email:, frames: and videos:, which apply live)
 sudo systemctl stop paraglider-detector           # stop; `disable` too to stop it starting at boot
 sudoedit /etc/paraglider-detector.env             # change the SMTP password, then restart
 ```
