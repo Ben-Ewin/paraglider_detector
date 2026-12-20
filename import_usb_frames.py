@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""Get the Pi's stored frames into the annotator (nu-marine-annotate).
+
+Two steps, controlled by one flag:
+
+    python import_usb_frames.py --USB     # 1) pop up a picker for the 'frames'
+                                          #    folder on the USB and cut any new
+                                          #    date folders into data/feed/frames
+                                          # 2) then upload to the annotator
+    python import_usb_frames.py           # just 2) upload to the annotator
+
+The "upload" adds every date folder under data/feed/frames to the annotator as a
+batch, skipping anything already in the app. It talks to the running app over
+HTTP, so start the annotator first (in ../nu-marine-annotate: `python app.py`).
+The app itself skips images it has already imported, so re-running is harmless -
+folders already in the app bring in nothing and create no empty batch.
+
+Needs nothing beyond the standard library. The USB step uses Tk; on
+Debian/Ubuntu/Raspberry Pi OS install it once with:  sudo apt install python3-tk
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+# Where the frames live in this project (next to this script).
+DEST_ROOT = Path(__file__).resolve().parent / "data" / "feed" / "frames"
+
+# The annotator (nu-marine-annotate), and which project to import into.
+APP_URL = "http://localhost:8000"
+PROJECT_SLUG = "paraglider-detector"
+
+# The trained model to auto-label with, and the inference size (config.yaml uses 1024).
+WEIGHTS = Path(__file__).resolve().parent / "models" / "best.pt"
+IMGSZ = 1024
+
+# Leaf folders are named by date, e.g. 2026-12-18 (also tolerates 26-12-18).
+DATE_RE = re.compile(r"^\d{2,4}-\d{2}-\d{2}$")
+
+
+# --------------------------------------------------------------------------- shared
+
+def find_date_folders(source: Path) -> list[Path]:
+    """Every date-named folder anywhere under `source`, sorted."""
+    return sorted(
+        p for p in source.rglob("*") if p.is_dir() and DATE_RE.match(p.name)
+    )
+
+
+def rel_key(date_dir: Path) -> Path:
+    """The <kind>/<camera>/<date> tail of a date folder.
+
+    Taking the last three parts means it doesn't matter whether a selected USB
+    folder is `frames` itself or something above it - the kind/camera/date
+    layout is preserved either way.
+    """
+    parts = date_dir.parts
+    return Path(*parts[-3:]) if len(parts) >= 3 else Path(date_dir.name)
+
+
+def count_files(folder: Path) -> int:
+    return sum(1 for p in folder.rglob("*") if p.is_file())
+
+
+def dir_size(folder: Path) -> int:
+    """Total size in bytes of every file under `folder`."""
+    total = 0
+    for p in folder.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def fmt_size(num: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if num < 1024 or unit == "GB":
+            return f"{num:.0f} {unit}" if unit == "B" else f"{num:.1f} {unit}"
+        num /= 1024
+    return f"{num:.1f} GB"
+
+
+def fmt_time(seconds: float) -> str:
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    m, s = divmod(seconds, 60)
+    if m < 60:
+        return f"{m}m {s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m"
+
+
+def _write_line(line: str, pad: int) -> None:
+    # Pad to a fixed width (clears a longer previous line) and truncate to it
+    # (a long filename must not wrap, or the next \r won't overwrite cleanly).
+    sys.stdout.write("\r" + line.ljust(pad)[:pad])
+    sys.stdout.flush()
+
+
+def render_progress(done: int, total: int, start: float, width: int = 28) -> None:
+    """Byte bar for the USB move: [####----] 45%  1.2/2.6 GB  eta 0m 31s."""
+    frac = (done / total) if total else 1.0
+    filled = int(width * frac)
+    bar = "#" * filled + "-" * (width - filled)
+    elapsed = time.monotonic() - start
+    eta = f"eta {fmt_time(elapsed * (total - done) / done)}" if done else "eta --"
+    _write_line(f"[{bar}] {frac * 100:3.0f}%  {fmt_size(done)}/{fmt_size(total)}  {eta}", 60)
+
+
+# --------------------------------------------------------------------------- USB move
+
+def move_from_usb() -> None:
+    """Pop up a picker and cut new date folders from the USB into DEST_ROOT."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox
+    except ImportError:
+        sys.exit(
+            "tkinter is not available (needed for the --USB picker). Install it with:\n"
+            "    sudo apt install python3-tk\n"
+            "or run without --USB to just upload what's already in data/feed/frames."
+        )
+
+    root = tk.Tk()
+    root.withdraw()
+
+    source_str = filedialog.askdirectory(title="Select the 'frames' folder on the USB")
+    if not source_str:
+        print("USB step cancelled - no folder picked.")
+        return
+
+    source = Path(source_str)
+    date_folders = find_date_folders(source)
+    if not date_folders:
+        messagebox.showwarning(
+            "Nothing to import",
+            f"No date folders (e.g. 2026-12-18) were found under:\n\n{source}\n\n"
+            "Pick the 'frames' folder from the USB.",
+        )
+        return
+
+    to_move: list[tuple[Path, Path]] = []
+    skipped: list[Path] = []
+    for src in date_folders:
+        target = DEST_ROOT / rel_key(src)
+        if target.exists():
+            skipped.append(target)
+        else:
+            to_move.append((src, target))
+
+    if not to_move:
+        messagebox.showinfo(
+            "Already up to date",
+            f"All {len(skipped)} date folder(s) are already in:\n\n{DEST_ROOT}\n\n"
+            "Nothing was moved.",
+        )
+        return
+
+    preview = "\n".join(
+        f"  \u2022 {t.relative_to(DEST_ROOT)}  ({count_files(s)} files)"
+        for s, t in to_move[:20]
+    )
+    if len(to_move) > 20:
+        preview += f"\n  \u2026 and {len(to_move) - 20} more"
+
+    if not messagebox.askokcancel(
+        "Confirm import",
+        f"Move {len(to_move)} new folder(s) from the USB into:\n{DEST_ROOT}\n\n"
+        f"{preview}\n\n"
+        f"{len(skipped)} folder(s) already here will be skipped (left on the USB).\n\n"
+        "The folders moved will be removed from the USB (cut & paste). Continue?",
+    ):
+        print("USB step cancelled.")
+        return
+
+    sizes = [dir_size(s) for s, _ in to_move]
+    total_bytes = sum(sizes)
+    moved, failed = [], []
+    done_bytes = 0
+    start = time.monotonic()
+    print(f"Moving {len(to_move)} folder(s), {fmt_size(total_bytes)} total:")
+    render_progress(done_bytes, total_bytes, start)
+    for (src, target), size in zip(to_move, sizes):
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(target))
+            moved.append(target)
+        except Exception as exc:  # keep going; report at the end
+            failed.append((target, exc))
+        done_bytes += size
+        render_progress(done_bytes, total_bytes, start)
+    print()
+    print(f"Moved {len(moved)} folder(s) in {fmt_time(time.monotonic() - start)}"
+          + (f", skipped {len(skipped)} already here" if skipped else "") + ".")
+
+    lines = [f"Moved {len(moved)} folder(s) into {DEST_ROOT}."]
+    if skipped:
+        lines.append(f"Skipped {len(skipped)} already here.")
+    if failed:
+        lines.append("")
+        lines.append(f"{len(failed)} folder(s) FAILED:")
+        lines += [f"  \u2022 {t.relative_to(DEST_ROOT)}: {exc}" for t, exc in failed]
+    (messagebox.showerror if failed else messagebox.showinfo)("USB import finished", "\n".join(lines))
+
+
+# --------------------------------------------------------------------------- upload
+
+def http_json(url: str, payload: dict | None = None, timeout: float = 60.0) -> object:
+    """GET (payload=None) or POST JSON, returning the parsed JSON response."""
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers,
+                                 method="POST" if payload is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def resolve_slug(base: str, preferred: str) -> str | None:
+    """Pick the project to import into; None if the app can't be reached."""
+    try:
+        projects = http_json(f"{base}/api/projects")
+    except (urllib.error.URLError, ConnectionError, OSError) as exc:
+        print(f"Could not reach the annotator at {base} ({exc}).")
+        print("Start it first:  cd ../nu-marine-annotate && python app.py")
+        return None
+
+    slugs = [p["slug"] for p in projects]
+    if preferred in slugs:
+        return preferred
+    if len(slugs) == 1:
+        print(f"Project '{preferred}' not found; using the only project, '{slugs[0]}'.")
+        return slugs[0]
+    if not slugs:
+        print("The annotator has no projects yet. Create one in the app first "
+              "(classes 'Paraglider' / 'Hang glider').")
+        return None
+    print(f"Project '{preferred}' not found. Available: {', '.join(slugs)}.")
+    print("Pass the right one with  --project <slug>.")
+    return None
+
+
+def render_upload(done: int, total: int, imported: int, start: float, msg: str,
+                  width: int = 22) -> None:
+    frac = (done / total) if total else 1.0
+    filled = int(width * frac)
+    bar = "#" * filled + "-" * (width - filled)
+    elapsed = time.monotonic() - start
+    eta = f"eta {fmt_time(elapsed * (total - done) / done)}" if done else "eta --"
+    _write_line(f"[{bar}] {done}/{total} folders  +{imported} imgs  {eta}  {msg}", 118)
+
+
+def upload_to_annotator(base: str, slug: str, kinds: list[str] | None) -> None:
+    folders = find_date_folders(DEST_ROOT)
+    if kinds:
+        folders = [f for f in folders if rel_key(f).parts[0] in kinds]
+    if not folders:
+        where = f"{DEST_ROOT}" + (f" (kinds: {', '.join(kinds)})" if kinds else "")
+        print(f"No date folders found under {where} - nothing to upload.")
+        return
+
+    # Breakdown so you can see what's about to go in (e.g. a big 'negatives' pile).
+    by_kind: dict[str, int] = {}
+    for f in folders:
+        by_kind[rel_key(f).parts[0]] = by_kind.get(rel_key(f).parts[0], 0) + 1
+    breakdown = ", ".join(f"{k} {n}" for k, n in sorted(by_kind.items()))
+    print(f"Uploading {len(folders)} date folder(s) to '{slug}' ({breakdown}).")
+    print("Folders already in the app are skipped automatically.\n")
+
+    added_batches = imported_total = already = 0
+    failures: list[tuple[str, str]] = []
+    start = time.monotonic()
+    render_upload(0, len(folders), 0, start, "")
+    for i, folder in enumerate(folders):
+        name = " ".join(rel_key(folder).parts)
+        body = {"path": str(folder.resolve()), "name": name,
+                "every": 1, "recursive": False, "stage": "unassigned"}
+        try:
+            job = http_json(f"{base}/api/projects/{slug}/import", body)
+            jid = job["id"]
+            while True:
+                j = http_json(f"{base}/api/jobs/{jid}")
+                render_upload(i, len(folders), imported_total, start,
+                              f"{name}: {j.get('message', '') or j['status']}")
+                if j["status"] in ("done", "error", "cancelled"):
+                    break
+                time.sleep(0.3)
+        except (urllib.error.URLError, ConnectionError, OSError) as exc:
+            failures.append((name, str(exc)))
+            render_upload(i + 1, len(folders), imported_total, start, f"{name}: FAILED")
+            continue
+
+        if j["status"] == "done":
+            result = j.get("result") or {}
+            n = int(result.get("imported", 0))
+            imported_total += n
+            if result.get("batch"):
+                added_batches += 1
+            else:
+                already += 1
+        else:
+            failures.append((name, j.get("error") or j["status"]))
+        render_upload(i + 1, len(folders), imported_total, start, name)
+
+    print()
+    print(f"Done in {fmt_time(time.monotonic() - start)}: "
+          f"added {added_batches} new batch(es), imported {imported_total} image(s), "
+          f"{already} folder(s) already in the app.")
+    if failures:
+        print(f"{len(failures)} folder(s) FAILED:")
+        for name, err in failures:
+            print(f"  \u2022 {name}: {err}")
+    if added_batches:
+        print()  # the auto-label step (if enabled) follows
+
+
+def render_label(done: int, total: int, labelled: int, start: float, msg: str,
+                 width: int = 22) -> None:
+    frac = (done / total) if total else 1.0
+    filled = int(width * frac)
+    bar = "#" * filled + "-" * (width - filled)
+    elapsed = time.monotonic() - start
+    eta = f"eta {fmt_time(elapsed * (total - done) / done)}" if done else "eta --"
+    _write_line(f"[{bar}] {done}/{total} batches  {labelled} labelled  {eta}  {msg}", 118)
+
+
+def autolabel_batches(base: str, slug: str, weights: Path, imgsz: int) -> None:
+    """Auto-label every batch's unassigned images with the trained model and send to Review."""
+    if not weights.exists():
+        print(f"\nSkipping auto-label: weights not found at {weights}.")
+        print("Train/copy the model there, or pass --weights <path>.")
+        return
+
+    # One request gets every not-yet-labelled image; group it by batch so each
+    # batch is one job (matching the app's own per-batch Auto-label).
+    try:
+        unassigned = http_json(f"{base}/api/projects/{slug}/images?stage=unassigned")
+        batches_meta = http_json(f"{base}/api/projects/{slug}")["batches"]
+    except (urllib.error.URLError, ConnectionError, OSError, KeyError) as exc:
+        print(f"\nCould not read the annotator to auto-label ({exc}).")
+        return
+
+    by_batch: dict[str, int] = {}
+    for im in unassigned:
+        by_batch[im["batch"]] = by_batch.get(im["batch"], 0) + 1
+    if not by_batch:
+        print("\nNo unlabelled batches to auto-label - every batch is already in Review "
+              "(or beyond). Nothing to do.")
+        return
+
+    order = sorted(by_batch, key=lambda b: batches_meta.get(b, {}).get("name", b))
+    total_imgs = sum(by_batch.values())
+    settings = {"model": {"type": "yolo", "weights": str(weights.resolve()), "imgsz": imgsz}}
+
+    print(f"\nAuto-labelling {total_imgs} image(s) across {len(order)} batch(es) "
+          f"with {weights.name} (imgsz {imgsz}) \u2192 Review:")
+    labelled_total = failed = 0
+    failures: list[tuple[str, str]] = []
+    start = time.monotonic()
+    render_label(0, len(order), 0, start, "")
+    for i, bid in enumerate(order):
+        name = batches_meta.get(bid, {}).get("name", bid)
+        body = {"batch": bid, "stage": "unassigned", "settings": settings,
+                "to_stage": "review", "preview": False}
+        try:
+            job = http_json(f"{base}/api/projects/{slug}/autolabel", body)
+            jid = job["id"]
+            while True:
+                j = http_json(f"{base}/api/jobs/{jid}")
+                render_label(i, len(order), labelled_total, start,
+                             f"{name}: {j.get('message', '') or j['status']}")
+                if j["status"] in ("done", "error", "cancelled"):
+                    break
+                time.sleep(0.5)
+        except (urllib.error.URLError, ConnectionError, OSError) as exc:
+            failures.append((name, str(exc)))
+            failed += 1
+            render_label(i + 1, len(order), labelled_total, start, f"{name}: FAILED")
+            continue
+
+        if j["status"] == "done":
+            labelled_total += int((j.get("result") or {}).get("done", 0))
+        else:
+            failures.append((name, j.get("error") or j["status"]))
+            failed += 1
+        render_label(i + 1, len(order), labelled_total, start, name)
+
+    print()
+    print(f"Done in {fmt_time(time.monotonic() - start)}: auto-labelled {labelled_total} "
+          f"image(s) and moved them to Review.")
+    if failures:
+        print(f"{failed} batch(es) FAILED:")
+        for name, err in failures:
+            print(f"  \u2022 {name}: {err}")
+    else:
+        print("Open the annotator's Review column to approve/reject (A / R).")
+
+
+# --------------------------------------------------------------------------- cli
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="Move Pi frames off a USB and/or upload them to the annotator.")
+    ap.add_argument("--USB", dest="usb", action="store_true",
+                    help="first pop up a picker for the USB 'frames' folder and cut "
+                         "new date folders into data/feed/frames, then upload")
+    ap.add_argument("--project", default=PROJECT_SLUG,
+                    help=f"annotator project slug (default: {PROJECT_SLUG})")
+    ap.add_argument("--app-url", default=APP_URL,
+                    help=f"annotator base URL (default: {APP_URL})")
+    ap.add_argument("--kind", nargs="+", metavar="KIND",
+                    choices=["hits", "near_misses", "negatives"],
+                    help="limit the upload to these kinds (default: all)")
+    ap.add_argument("--no-label", dest="label", action="store_false",
+                    help="only upload; don't auto-label or send to Review")
+    ap.add_argument("--weights", default=str(WEIGHTS), type=Path,
+                    help=f"model to auto-label with (default: {WEIGHTS})")
+    ap.add_argument("--imgsz", default=IMGSZ, type=int,
+                    help=f"inference image size for auto-label (default: {IMGSZ})")
+    args = ap.parse_args()
+
+    base = args.app_url.rstrip("/")
+    if args.usb:
+        move_from_usb()
+
+    slug = resolve_slug(base, args.project)
+    if slug is None:
+        return
+    upload_to_annotator(base, slug, args.kind)
+    if args.label:
+        autolabel_batches(base, slug, args.weights, args.imgsz)
+
+
+if __name__ == "__main__":
+    main()
