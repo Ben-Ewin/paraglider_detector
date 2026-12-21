@@ -9,7 +9,7 @@ device: null                # null = auto (cuda > cpu); or "cpu", "cuda:0"
 #   Hang glider: 0.45
 # (it is logged either way via log_classes, so replay.py can show what it would have done first).
 thresholds:                 # keys must match the dataset's class names exactly (case and spaces)
-  Paraglider: 0.45
+  Paraglider: 0.60
 log_classes: [Paraglider, Hang glider]   # max confidence of these is logged every frame
 
 # Sessions, per camera. A session STARTS (one "spotted" email) when min_hits positive frames arrive
@@ -90,5 +90,5 @@ email:
   username: "paraglider099@gmail.com"              # the account you send from, e.g. your Gmail address
   password_env: PARAGLIDER_SMTP_PASSWORD   # the NAME of the environment variable holding the password - not the password
   sender: ""                # defaults to username
-  recipients: ["r4th3rb3h1k1ng@gmail.com", "changed.dave@pm.me", "saxon.c@outlook.com"]            # e.g. [you@example.com]
+  recipients: ["r4th3rb3h1k1ng@gmail.com", "changed.dave@pm.me"]            # e.g. [you@example.com]
   attach_frame: true        # attach the frame with the detections boxed to the "spotted" email
