@@ -29,6 +29,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import date, datetime
 from pathlib import Path
 
 # Where the frames live in this project (next to this script).
@@ -45,6 +46,11 @@ IMGSZ = 1024
 # Leaf folders are named by date, e.g. 2026-12-18 (also tolerates 26-12-18).
 DATE_RE = re.compile(r"^\d{2,4}-\d{2}-\d{2}$")
 
+# Today's folder is still being written until the cameras' active hours end (21:00),
+# so by default we hold it back to avoid importing an incomplete day. Override with
+# --include-today, or just re-run after 9pm.
+COMPLETE_AFTER_HOUR = 21
+
 
 # --------------------------------------------------------------------------- shared
 
@@ -53,6 +59,17 @@ def find_date_folders(source: Path) -> list[Path]:
     return sorted(
         p for p in source.rglob("*") if p.is_dir() and DATE_RE.match(p.name)
     )
+
+
+def drop_today(folders: list[Path], include_today: bool) -> tuple[list[Path], list[Path]]:
+    """Split off the current date's folders unless --include-today, or it's past 9pm
+    (when the day's frames are complete). Returns (kept, held_back)."""
+    if include_today or datetime.now().hour >= COMPLETE_AFTER_HOUR:
+        return folders, []
+    today = date.today().isoformat()
+    kept = [f for f in folders if f.name != today]
+    held = [f for f in folders if f.name == today]
+    return kept, held
 
 
 def rel_key(date_dir: Path) -> Path:
@@ -120,7 +137,7 @@ def render_progress(done: int, total: int, start: float, width: int = 28) -> Non
 
 # --------------------------------------------------------------------------- USB move
 
-def move_from_usb() -> None:
+def move_from_usb(include_today: bool = False) -> None:
     """Pop up a picker and cut new date folders from the USB into DEST_ROOT."""
     try:
         import tkinter as tk
@@ -150,6 +167,19 @@ def move_from_usb() -> None:
         )
         return
 
+    date_folders, held = drop_today(date_folders, include_today)
+    held_note = ""
+    if held:
+        held_note = (f"\n\nHolding back today's folder ({date.today().isoformat()}) - "
+                     "it's still being written. Re-run after 9pm, or use --include-today.")
+    if not date_folders:
+        messagebox.showinfo(
+            "Only today's folder found",
+            f"The only date folder(s) on the USB are today's, which are still being "
+            f"written. Nothing moved.{held_note}",
+        )
+        return
+
     to_move: list[tuple[Path, Path]] = []
     skipped: list[Path] = []
     for src in date_folders:
@@ -163,7 +193,7 @@ def move_from_usb() -> None:
         messagebox.showinfo(
             "Already up to date",
             f"All {len(skipped)} date folder(s) are already in:\n\n{DEST_ROOT}\n\n"
-            "Nothing was moved.",
+            f"Nothing was moved.{held_note}",
         )
         return
 
@@ -179,7 +209,7 @@ def move_from_usb() -> None:
         f"Move {len(to_move)} new folder(s) from the USB into:\n{DEST_ROOT}\n\n"
         f"{preview}\n\n"
         f"{len(skipped)} folder(s) already here will be skipped (left on the USB).\n\n"
-        "The folders moved will be removed from the USB (cut & paste). Continue?",
+        f"The folders moved will be removed from the USB (cut & paste). Continue?{held_note}",
     ):
         print("USB step cancelled.")
         return
@@ -263,13 +293,18 @@ def render_upload(done: int, total: int, imported: int, start: float, msg: str,
     _write_line(f"[{bar}] {done}/{total} folders  +{imported} imgs  {eta}  {msg}", 118)
 
 
-def upload_to_annotator(base: str, slug: str, kinds: list[str] | None) -> None:
+def upload_to_annotator(base: str, slug: str, kinds: list[str] | None,
+                        include_today: bool = False) -> None:
     folders = find_date_folders(DEST_ROOT)
     if kinds:
         folders = [f for f in folders if rel_key(f).parts[0] in kinds]
+    folders, held = drop_today(folders, include_today)
+    if held:
+        print(f"Holding back today's folder ({date.today().isoformat()}): still being "
+              f"written. Re-run after 9pm, or use --include-today.")
     if not folders:
         where = f"{DEST_ROOT}" + (f" (kinds: {', '.join(kinds)})" if kinds else "")
-        print(f"No date folders found under {where} - nothing to upload.")
+        print(f"No complete date folders to upload under {where}.")
         return
 
     # Breakdown so you can see what's about to go in (e.g. a big 'negatives' pile).
@@ -436,6 +471,9 @@ def main() -> None:
                     help="only upload; don't auto-label or send to Review")
     ap.add_argument("--no-upload", dest="upload", action="store_false",
                     help="skip the upload step; just auto-label the unassigned batches already in the app")
+    ap.add_argument("--include-today", dest="include_today", action="store_true",
+                    help="also import today's date folders (held back by default until "
+                         f"{COMPLETE_AFTER_HOUR}:00, since today is still being recorded)")
     ap.add_argument("--conf", type=float, metavar="FRACTION",
                     help="auto-label confidence threshold 0-1 (e.g. 0.55); default: the project's current value")
     ap.add_argument("--weights", default=str(WEIGHTS), type=Path,
@@ -446,13 +484,13 @@ def main() -> None:
 
     base = args.app_url.rstrip("/")
     if args.usb:
-        move_from_usb()
+        move_from_usb(args.include_today)
 
     slug = resolve_slug(base, args.project)
     if slug is None:
         return
     if args.upload:
-        upload_to_annotator(base, slug, args.kind)
+        upload_to_annotator(base, slug, args.kind, args.include_today)
     if args.label:
         autolabel_batches(base, slug, args.weights, args.imgsz, args.conf)
 
