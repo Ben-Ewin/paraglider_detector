@@ -278,6 +278,38 @@ yolo export model=models/best.pt format=ncnn imgsz=1024      # -> models/best_nc
 
 ## Open decisions
 
+### Next model version (v6): more hang gliders
+
+**Deployed: v4** (`models/best.pt`). v5 was trained and A/B-tested against v4 (valid/test frozen identical) and
+**shelved**: adding 164 Strzelecki defocus negatives + 12 Dudley paraglider frames to train only made it more
+conservative (precision up, recall down) with no real-world gain — v4 already fires 0/164 on the Strzelecki
+defocus event and has 0 false positives on held-out feed frames, so those negatives were redundant.
+
+The remaining weak spot is the **Hang glider** class. Dataset today (v5 export):
+
+| | Paraglider inst | Hang glider inst | Hang imgs |
+|---|---|---|---|
+| train | 1251 | **50** | 47 |
+| valid | 300 | 20 | 20 |
+| test | 164 | 21 | 21 |
+
+That is **P:H ≈ 19:1**, with only 47 hang images in train. Hang recall is ~0.5–0.65 (vs ~0.93 paraglider).
+Plan for v6, in priority order:
+
+1. **More real hang frames (the only true fix).** Mine the feed, especially frames where `Hang glider` scored
+   ≥ 0.2 (the Para↔Hang confusion set) and any genuine hang gliders across cameras/dates. Import as a `hang_*`
+   batch, **add to train only** so valid/test stay frozen and v6 stays comparable to v4/v5. Target 50 → 150+
+   hang instances.
+2. **Make the 47 existing hang images count more** (works even before new data): oversample (duplicate the hang
+   train images ~5×), or export `format=segmentation` and train with `copy_paste=0.3` to paste hang canopies onto
+   varied backgrounds (we have polygon masks).
+3. **Config nudge:** raise the classification loss gain (`cls=0.5 → ~1.0`); keep everything else identical to v4/v5.
+
+Evaluate v6 on the frozen valid/test (compare hang recall v4/v5/v6) plus a held-out feed hang check.
+**Caveat:** only 20 valid / 21 test hang instances, so each metric moves in ~5% steps — numbers will be noisy.
+Once feed mining yields plenty, route some new hang frames into valid/test too (a later v7, which breaks the
+frozen comparison at that point).
+
 ### Tiled (overlapping-crop) training and inference: decide after looking at the data
 
 The camera frames are large (3840×2160 for `merewether` / `dudley`, 3279×1845 for `dudley_west` /
