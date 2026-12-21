@@ -187,7 +187,8 @@ python -m paraglider_detector.monitor --ignore-hours            # run around the
   python replay.py --camera merewether --threshold Paraglider=0.55 --min-hits 3 --window 15 --end-after 60
   ```
 
-- **Improve the model:** import `data/feed/frames/<kind>/<camera>/<date>/` into nu-marine-annotate, one folder per
+- **Improve the model** (from a Pi, see [Getting frames off the Pi](#running-on-a-raspberry-pi)): import
+  `data/feed/frames/<kind>/<camera>/<date>/` into nu-marine-annotate, one folder per
   camera and day (`near_misses` first: they are what the model gets wrong), with "Every Nth image" to thin out
   negatives. Label with Label Assist using `models/best.pt`, then retrain.
 
@@ -267,6 +268,23 @@ config changes on your PC and push them, or `git stash && git pull && git stash 
 
 Restarting during a flying session forgets that session (no "session over" email, and a second "spotted" email
 if gliders are still up), so restart when nothing is flying or after 21:00.
+
+**Getting frames off the Pi** (to retrain on them): plug in a USB and run `export_usb_frames.py` on the Pi. It
+copies `data/feed/frames/<kind>/<camera>/<date>/` for a date or date range to the USB, under `frames/`; then on the
+annotator machine run `python import_usb_frames.py --USB`, pick that `frames` folder, and it moves the new folders into
+the annotator, uploads them and auto-labels them. Exporting needs the desktop (it uses Tk: `sudo apt install python3-tk`)
+unless you give both a date and `--dest`:
+
+```bash
+python export_usb_frames.py                             # popup: tick dates, kinds, and where to copy to
+python export_usb_frames.py --date 2026-12-21 --dest /media/$USER/USB      # one day, no popup (asks y/N)
+python export_usb_frames.py --from 2026-12-20 --to 2026-12-22 --kind hits near_misses --dest /media/$USER/USB --yes
+```
+
+Frames are copied, not moved (the `keep_days` clean-up still owns the originals), and files already on the USB are
+skipped, so re-running only adds what is new. It flushes everything to disk before saying it has finished, so it is then
+safe to unplug. `import_usb_frames.py` skips any date folder it already has, so export finished days: a day exported
+part-way through and imported won't get its later frames on the next import.
 
 **Optional, faster:** export the model to NCNN (an ARM-optimised format) on the Pi and point `weights:` at the
 folder it creates. No code change, roughly 2-3× faster, but check its detections against `best.pt` with
