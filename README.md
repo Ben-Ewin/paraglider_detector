@@ -189,7 +189,77 @@ python -m paraglider_detector.monitor --ignore-hours            # run around the
 
 - **Improve the model:** import `data/feed/frames/<kind>/<camera>/<date>/` into nu-marine-annotate, one folder per
   camera and day (`near_misses` first: they are what the model gets wrong), with "Every Nth image" to thin out
-  negatives. Label with Label Assist using `models/best.pt`, then retrain.
+  negatives. Label with Label Assist using `models/best.pt`, then retrain. `import_usb_frames.py` (below) does all
+  of this in one command.
+
+## Getting footage into the annotator (`import_usb_frames.py`)
+
+`import_usb_frames.py` is the one-command bridge from the Pi's saved frames to nu-marine-annotate's **Review**
+column. It does three things, the last two by default:
+
+1. **Move** (only with `--USB`) — pops up a folder picker for the `frames` folder on a USB stick and *cuts* each
+   new `<kind>/<camera>/<date>` folder into this repo's `data/feed/frames/`. Folders already there are skipped and
+   left on the USB, so it never overwrites or merges. Byte-based progress bar with an ETA.
+2. **Upload** — adds every date folder under `data/feed/frames/` to the annotator as a batch, by driving the app's
+   own import API. The app dedupes by source path, so a folder already imported brings in nothing and creates no
+   empty batch — the script is safe to re-run.
+3. **Auto-label → Review** — runs `models/best.pt` over each batch's unassigned images and moves them to **Review**,
+   ready to approve/reject (**A** / **R**). One batch at a time (the app serialises model runs on the GPU anyway).
+
+It uses the standard library only (`urllib` for the API, `tkinter` for the picker — `sudo apt install python3-tk`
+if the picker is missing).
+
+### Before you run it
+
+- **Start the annotator** on this machine: `cd ../nu-marine-annotate && python app.py`. The script talks to it over
+  HTTP (default `http://localhost:8000`); if it can't connect it tells you to start the app.
+- The annotator must already have a project (default slug `paraglider-detector`) whose classes are exactly
+  `Paraglider` / `Hang glider`, so the model's class names line up.
+
+### Usage
+
+```bash
+python import_usb_frames.py --USB                      # USB → move → upload → auto-label → Review (the full run)
+python import_usb_frames.py                            # upload + auto-label what's already in data/feed/frames
+python import_usb_frames.py --kind hits near_misses    # skip the big negatives pile (review only what matters)
+python import_usb_frames.py --no-label                 # just upload; label later in the app
+python import_usb_frames.py --no-upload --conf 0.55    # only (re-)label the current Unassigned batches, at 55%
+python import_usb_frames.py --include-today            # also import today's folder (see below)
+```
+
+### Today's folder is held back by default
+
+The Pi is still writing **today's** date folder while the cameras are active (05:00–21:00), so importing it mid-day
+would grab an incomplete day. The script therefore **skips the current date** in both the move and the upload until
+it is **after 21:00** (local time), or you pass `--include-today`. Older days always import normally. Re-run in the
+evening to pick the day up.
+
+### What each run is safe to repeat
+
+Every step is idempotent: already-moved folders are skipped, already-imported frames bring in nothing, and
+auto-label only touches images still in **Unassigned** (it won't re-review a batch you've already worked). So the
+normal routine — plug in the USB and run `--USB` each evening — just adds the new, complete days.
+
+### Flags
+
+| Flag | Effect |
+|---|---|
+| `--USB` | Start with the USB folder picker and cut new date folders into `data/feed/frames/`, then upload. Without it, the script works from what's already in `data/feed/frames/`. |
+| `--kind hits near_misses negatives` | Limit the upload to these kinds (default: all). `negatives` is large (empty sky), so for a review pass use `--kind hits near_misses`. |
+| `--no-upload` | Skip the upload step; only auto-label the Unassigned batches already in the app. |
+| `--no-label` | Only upload; don't auto-label or move anything to Review. |
+| `--include-today` | Import today's date folder too, instead of holding it back until 21:00. |
+| `--conf <0–1>` | Auto-label confidence threshold, e.g. `0.55`. Persisted as the project's threshold. Default: the project's current value. |
+| `--weights <path>` | Model to auto-label with (default `models/best.pt`). If missing, the upload still runs and only the label step is skipped. |
+| `--imgsz <px>` | Inference size for auto-label (default `1024`, matching `config.yaml`). |
+| `--project <slug>` / `--app-url <url>` | Point at a different annotator project or address. |
+
+### Removing a bad import
+
+Deleting a batch in the annotator (board → batch card → delete) removes those images from the app but **not** the
+local folder they came from. Because the upload dedupes by source path and the move skips folders already present,
+that local folder would block a clean re-import — so if a day imported incomplete, delete its folder under
+`data/feed/frames/<kind>/<camera>/<date>/` as well before re-importing the complete day from the Pi.
 
 ## Running on a Raspberry Pi
 
