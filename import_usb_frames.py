@@ -337,8 +337,13 @@ def render_label(done: int, total: int, labelled: int, start: float, msg: str,
     _write_line(f"[{bar}] {done}/{total} batches  {labelled} labelled  {eta}  {msg}", 118)
 
 
-def autolabel_batches(base: str, slug: str, weights: Path, imgsz: int) -> None:
-    """Auto-label every batch's unassigned images with the trained model and send to Review."""
+def autolabel_batches(base: str, slug: str, weights: Path, imgsz: int,
+                      conf: float | None = None) -> None:
+    """Auto-label every batch's unassigned images with the trained model and send to Review.
+
+    conf (0-1) sets the confidence threshold: only boxes at or above it are kept.
+    Left as None, the project's current threshold is used.
+    """
     if not weights.exists():
         print(f"\nSkipping auto-label: weights not found at {weights}.")
         print("Train/copy the model there, or pass --weights <path>.")
@@ -364,9 +369,12 @@ def autolabel_batches(base: str, slug: str, weights: Path, imgsz: int) -> None:
     order = sorted(by_batch, key=lambda b: batches_meta.get(b, {}).get("name", b))
     total_imgs = sum(by_batch.values())
     settings = {"model": {"type": "yolo", "weights": str(weights.resolve()), "imgsz": imgsz}}
+    if conf is not None:
+        settings["conf"] = conf
 
+    thr = f" at {conf * 100:.0f}% threshold" if conf is not None else ""
     print(f"\nAuto-labelling {total_imgs} image(s) across {len(order)} batch(es) "
-          f"with {weights.name} (imgsz {imgsz}) \u2192 Review:")
+          f"with {weights.name} (imgsz {imgsz}){thr} \u2192 Review:")
     labelled_total = failed = 0
     failures: list[tuple[str, str]] = []
     start = time.monotonic()
@@ -426,6 +434,10 @@ def main() -> None:
                     help="limit the upload to these kinds (default: all)")
     ap.add_argument("--no-label", dest="label", action="store_false",
                     help="only upload; don't auto-label or send to Review")
+    ap.add_argument("--no-upload", dest="upload", action="store_false",
+                    help="skip the upload step; just auto-label the unassigned batches already in the app")
+    ap.add_argument("--conf", type=float, metavar="FRACTION",
+                    help="auto-label confidence threshold 0-1 (e.g. 0.55); default: the project's current value")
     ap.add_argument("--weights", default=str(WEIGHTS), type=Path,
                     help=f"model to auto-label with (default: {WEIGHTS})")
     ap.add_argument("--imgsz", default=IMGSZ, type=int,
@@ -439,9 +451,10 @@ def main() -> None:
     slug = resolve_slug(base, args.project)
     if slug is None:
         return
-    upload_to_annotator(base, slug, args.kind)
+    if args.upload:
+        upload_to_annotator(base, slug, args.kind)
     if args.label:
-        autolabel_batches(base, slug, args.weights, args.imgsz)
+        autolabel_batches(base, slug, args.weights, args.imgsz, args.conf)
 
 
 if __name__ == "__main__":
