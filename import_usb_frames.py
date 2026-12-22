@@ -5,7 +5,7 @@ Two steps, controlled by one flag:
 
     python import_usb_frames.py --USB     # 1) pop up a picker for the 'frames'
                                           #    folder on the USB and cut any new
-                                          #    date folders into data/feed/frames
+                                          #    frames into data/feed/frames
                                           # 2) then upload to the annotator
     python import_usb_frames.py           # just 2) upload to the annotator
 
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sys
@@ -51,14 +52,32 @@ DATE_RE = re.compile(r"^\d{2,4}-\d{2}-\d{2}$")
 # --include-today, or just re-run after 9pm.
 COMPLETE_AFTER_HOUR = 21
 
+# Folders never searched for frames (hidden ones, e.g. .Trash-1000, are skipped too).
+SKIP_DIRS = {"System Volume Information", "$RECYCLE.BIN"}
+
 
 # --------------------------------------------------------------------------- shared
 
 def find_date_folders(source: Path) -> list[Path]:
-    """Every date-named folder anywhere under `source`, sorted."""
-    return sorted(
-        p for p in source.rglob("*") if p.is_dir() and DATE_RE.match(p.name)
-    )
+    """Every date-named folder under `source`, sorted.
+
+    Date folders are leaves: we don't look inside one for more (a stray nested
+    <date>/<date> copy must not become a batch of its own). Hidden folders such as
+    a USB's .Trash-1000, and Windows' System Volume Information, are skipped too -
+    a binned copy of 'frames' in the trash would otherwise be imported again.
+    """
+    found = []
+    for dirpath, dirnames, _ in os.walk(source):
+        descend = []
+        for d in dirnames:
+            if d.startswith(".") or d in SKIP_DIRS:
+                continue
+            if DATE_RE.match(d):
+                found.append(Path(dirpath) / d)
+            else:
+                descend.append(d)
+        dirnames[:] = descend
+    return sorted(found)
 
 
 def drop_today(folders: list[Path], include_today: bool) -> tuple[list[Path], list[Path]]:
@@ -81,22 +100,6 @@ def rel_key(date_dir: Path) -> Path:
     """
     parts = date_dir.parts
     return Path(*parts[-3:]) if len(parts) >= 3 else Path(date_dir.name)
-
-
-def count_files(folder: Path) -> int:
-    return sum(1 for p in folder.rglob("*") if p.is_file())
-
-
-def dir_size(folder: Path) -> int:
-    """Total size in bytes of every file under `folder`."""
-    total = 0
-    for p in folder.rglob("*"):
-        if p.is_file():
-            try:
-                total += p.stat().st_size
-            except OSError:
-                pass
-    return total
 
 
 def fmt_size(num: float) -> str:
@@ -138,7 +141,7 @@ def render_progress(done: int, total: int, start: float, width: int = 28) -> Non
 # --------------------------------------------------------------------------- USB move
 
 def move_from_usb(include_today: bool = False) -> None:
-    """Pop up a picker and cut new date folders from the USB into DEST_ROOT."""
+    """Pop up a picker and cut new frames from the USB's date folders into DEST_ROOT."""
     try:
         import tkinter as tk
         from tkinter import filedialog, messagebox
@@ -180,67 +183,117 @@ def move_from_usb(include_today: bool = False) -> None:
         )
         return
 
-    to_move: list[tuple[Path, Path]] = []
-    skipped: list[Path] = []
+    # One source per kind/camera/date. Two USB folders with the same tail (e.g. a
+    # second copy of 'frames' next to the real one) used to both be "new": the
+    # second shutil.move then landed INSIDE the first, as a nested <date>/<date>.
+    by_key: dict[Path, Path] = {}
+    dupes: list[Path] = []
     for src in date_folders:
-        target = DEST_ROOT / rel_key(src)
-        if target.exists():
-            skipped.append(target)
+        key = rel_key(src)
+        if key in by_key:
+            dupes.append(src)
         else:
-            to_move.append((src, target))
+            by_key[key] = src
 
-    if not to_move:
+    # Work file by file, so a folder that is already here (e.g. today imported
+    # early with --include-today, then exported again in the evening) gets its
+    # new frames merged in, instead of the whole folder being left on the USB.
+    plan: list[tuple[Path, Path, list[Path], int]] = []  # src, target, new files, n already here
+    up_to_date: list[Path] = []
+    for key, src in by_key.items():
+        target = DEST_ROOT / key
+        files = sorted(p for p in src.iterdir() if p.is_file() and not p.name.endswith(".part"))
+        new = [p for p in files if not (target / p.name).exists()]
+        if new:
+            plan.append((src, target, new, len(files) - len(new)))
+        else:
+            up_to_date.append(target)
+
+    dupe_note = ""
+    if dupes:
+        shown = "\n".join(f"  \u2022 {d}" for d in dupes[:5])
+        more = f"\n  \u2026 and {len(dupes) - 5} more" if len(dupes) > 5 else ""
+        dupe_note = (f"\n\nIgnored {len(dupes)} duplicate folder(s) (same kind/camera/date as "
+                     f"another one under the folder you picked):\n{shown}{more}")
+
+    if not plan:
         messagebox.showinfo(
             "Already up to date",
-            f"All {len(skipped)} date folder(s) are already in:\n\n{DEST_ROOT}\n\n"
-            f"Nothing was moved.{held_note}",
+            f"Every frame in the {len(up_to_date)} date folder(s) is already in:\n\n{DEST_ROOT}\n\n"
+            f"Nothing was moved.{held_note}{dupe_note}",
         )
         return
 
     preview = "\n".join(
-        f"  \u2022 {t.relative_to(DEST_ROOT)}  ({count_files(s)} files)"
-        for s, t in to_move[:20]
+        f"  \u2022 {t.relative_to(DEST_ROOT)}  ({len(new)} new"
+        + (f", {here} already here" if here else "") + ")"
+        for _, t, new, here in plan[:20]
     )
-    if len(to_move) > 20:
-        preview += f"\n  \u2026 and {len(to_move) - 20} more"
+    if len(plan) > 20:
+        preview += f"\n  \u2026 and {len(plan) - 20} more"
 
+    n_files = sum(len(new) for _, _, new, _ in plan)
     if not messagebox.askokcancel(
         "Confirm import",
-        f"Move {len(to_move)} new folder(s) from the USB into:\n{DEST_ROOT}\n\n"
+        f"Move {n_files} new frame(s) in {len(plan)} folder(s) from the USB into:\n{DEST_ROOT}\n\n"
         f"{preview}\n\n"
-        f"{len(skipped)} folder(s) already here will be skipped (left on the USB).\n\n"
-        f"The folders moved will be removed from the USB (cut & paste). Continue?{held_note}",
+        f"{len(up_to_date)} folder(s) fully here already will be skipped (left on the USB). "
+        f"Frames already here are left on the USB too.\n\n"
+        f"The frames moved will be removed from the USB (cut & paste). "
+        f"Continue?{held_note}{dupe_note}",
     ):
         print("USB step cancelled.")
         return
 
-    sizes = [dir_size(s) for s, _ in to_move]
-    total_bytes = sum(sizes)
-    moved, failed = [], []
+    total_bytes = sum(p.stat().st_size for _, _, new, _ in plan for p in new)
+    moved_files = 0
+    failed: list[tuple[Path, Exception]] = []
     done_bytes = 0
-    start = time.monotonic()
-    print(f"Moving {len(to_move)} folder(s), {fmt_size(total_bytes)} total:")
+    start = last = time.monotonic()
+    print(f"Moving {n_files} frame(s) in {len(plan)} folder(s), {fmt_size(total_bytes)} total:")
     render_progress(done_bytes, total_bytes, start)
-    for (src, target), size in zip(to_move, sizes):
+    for src, target, new, _ in plan:
+        target.mkdir(parents=True, exist_ok=True)
+        for f in new:
+            size = f.stat().st_size
+            dst = target / f.name
+            tmp = dst.with_name(dst.name + ".part")
+            try:
+                # Copy to .part then rename, so a pulled USB can't leave a truncated
+                # frame that later counts as "already here"; only then delete the source.
+                shutil.copy2(f, tmp)
+                tmp.replace(dst)
+                f.unlink()
+                moved_files += 1
+            except Exception as exc:  # keep going; report at the end
+                failed.append((dst, exc))
+                tmp.unlink(missing_ok=True)
+            done_bytes += size
+            if time.monotonic() - last > 0.2:
+                render_progress(done_bytes, total_bytes, start)
+                last = time.monotonic()
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(target))
-            moved.append(target)
-        except Exception as exc:  # keep going; report at the end
-            failed.append((target, exc))
-        done_bytes += size
-        render_progress(done_bytes, total_bytes, start)
+            src.rmdir()  # only succeeds once it's empty
+        except OSError:
+            pass
+    render_progress(done_bytes, total_bytes, start)
     print()
-    print(f"Moved {len(moved)} folder(s) in {fmt_time(time.monotonic() - start)}"
-          + (f", skipped {len(skipped)} already here" if skipped else "") + ".")
+    print(f"Moved {moved_files} frame(s) into {len(plan)} folder(s) in "
+          f"{fmt_time(time.monotonic() - start)}"
+          + (f", skipped {len(up_to_date)} folder(s) already here" if up_to_date else "")
+          + (f", ignored {len(dupes)} duplicate folder(s)" if dupes else "") + ".")
 
-    lines = [f"Moved {len(moved)} folder(s) into {DEST_ROOT}."]
-    if skipped:
-        lines.append(f"Skipped {len(skipped)} already here.")
+    lines = [f"Moved {moved_files} frame(s) into {len(plan)} folder(s) under {DEST_ROOT}."]
+    if up_to_date:
+        lines.append(f"Skipped {len(up_to_date)} folder(s) already here.")
+    if dupes:
+        lines.append(f"Ignored {len(dupes)} duplicate folder(s) (left where they were).")
     if failed:
         lines.append("")
-        lines.append(f"{len(failed)} folder(s) FAILED:")
-        lines += [f"  \u2022 {t.relative_to(DEST_ROOT)}: {exc}" for t, exc in failed]
+        lines.append(f"{len(failed)} frame(s) FAILED:")
+        lines += [f"  \u2022 {t.relative_to(DEST_ROOT)}: {exc}" for t, exc in failed[:15]]
+        if len(failed) > 15:
+            lines.append(f"  \u2026 and {len(failed) - 15} more")
     (messagebox.showerror if failed else messagebox.showinfo)("USB import finished", "\n".join(lines))
 
 

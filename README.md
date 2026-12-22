@@ -199,8 +199,11 @@ python -m paraglider_detector.monitor --ignore-hours            # run around the
 column. It does three things, the last two by default:
 
 1. **Move** (only with `--USB`) — pops up a folder picker for the `frames` folder on a USB stick and *cuts* each
-   new `<kind>/<camera>/<date>` folder into this repo's `data/feed/frames/`. Folders already there are skipped and
-   left on the USB, so it never overwrites or merges. Byte-based progress bar with an ETA.
+   `<kind>/<camera>/<date>` folder's new frames into this repo's `data/feed/frames/`. A date folder already here
+   gets only the frames it is missing (so a day imported early with `--include-today` can be topped up later);
+   frames already here are left on the USB and nothing is overwritten. Hidden folders (e.g. the USB's
+   `.Trash-1000`) are ignored, and if two folders under the pick share a kind/camera/date only the first is used.
+   Byte-based progress bar with an ETA.
 2. **Upload** — adds every date folder under `data/feed/frames/` to the annotator as a batch, by driving the app's
    own import API. The app dedupes by source path, so a folder already imported brings in nothing and creates no
    empty batch — the script is safe to re-run.
@@ -245,7 +248,7 @@ normal routine — plug in the USB and run `--USB` each evening — just adds th
 
 | Flag | Effect |
 |---|---|
-| `--USB` | Start with the USB folder picker and cut new date folders into `data/feed/frames/`, then upload. Without it, the script works from what's already in `data/feed/frames/`. |
+| `--USB` | Start with the USB folder picker and cut new frames into `data/feed/frames/` (merging into date folders already there; hidden folders such as the USB trash are ignored), then upload. Without it, the script works from what's already in `data/feed/frames/`. |
 | `--kind hits near_misses negatives` | Limit the upload to these kinds (default: all). `negatives` is large (empty sky), so for a review pass use `--kind hits near_misses`. |
 | `--no-upload` | Skip the upload step; only auto-label the Unassigned batches already in the app. |
 | `--no-label` | Only upload; don't auto-label or move anything to Review. |
