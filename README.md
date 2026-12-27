@@ -204,11 +204,17 @@ column. It does three things, the last two by default:
    frames already here are left on the USB and nothing is overwritten. Hidden folders (e.g. the USB's
    `.Trash-1000`) are ignored, and if two folders under the pick share a kind/camera/date only the first is used.
    Byte-based progress bar with an ETA.
-2. **Upload** — adds every date folder under `data/feed/frames/` to the annotator as a batch, by driving the app's
-   own import API. The app dedupes by source path, so a folder already imported brings in nothing and creates no
-   empty batch — the script is safe to re-run.
-3. **Auto-label → Review** — runs `models/best.pt` over each batch's unassigned images and moves them to **Review**,
-   ready to approve/reject (**A** / **R**). One batch at a time (the app serialises model runs on the GPU anyway).
+2. **Upload** — adds date folders to the annotator as batches, by driving the app's own import API. With `--USB`,
+   only the folders that just received frames from the USB are uploaded; if nothing came off the USB, the script
+   stops there. Without `--USB`, every date folder under `data/feed/frames/` is uploaded. The app dedupes by source
+   path, so a folder already imported brings in nothing and creates no empty batch. But it only knows the images
+   it currently holds: frames you **deleted** from the app come back on a full (non-`--USB`) upload.
+3. **Auto-label → Review** — runs `models/best.pt` over unassigned images and moves them to **Review**, ready to
+   approve/reject (**A** / **R**). With `--USB`, only the batches this run created; otherwise every batch's
+   unassigned images. One batch at a time (the app serialises model runs on the GPU anyway).
+
+   A folder topped up from the USB is uploaded as a whole folder (the app's import works per folder), so frames
+   you deleted from *that* folder in the app would come back with the new ones.
 
 It uses the standard library only (`urllib` for the API, `tkinter` for the picker — `sudo apt install python3-tk`
 if the picker is missing).
@@ -242,13 +248,14 @@ evening to pick the day up.
 
 Every step is idempotent: already-moved folders are skipped, already-imported frames bring in nothing, and
 auto-label only touches images still in **Unassigned** (it won't re-review a batch you've already worked). So the
-normal routine — plug in the USB and run `--USB` each evening — just adds the new, complete days.
+normal routine — plug in the USB and run `--USB` each evening — just adds the new, complete days, and never touches
+older folders you removed from the app.
 
 ### Flags
 
 | Flag | Effect |
 |---|---|
-| `--USB` | Start with the USB folder picker and cut new frames into `data/feed/frames/` (merging into date folders already there; hidden folders such as the USB trash are ignored), then upload. Without it, the script works from what's already in `data/feed/frames/`. |
+| `--USB` | Start with the USB folder picker and cut new frames into `data/feed/frames/` (merging into date folders already there; hidden folders such as the USB trash are ignored), then upload and auto-label only those folders. Without it, the script works from everything already in `data/feed/frames/` (re-adding frames deleted from the app). |
 | `--kind hits near_misses negatives` | Limit the upload to these kinds (default: all). `negatives` is large (empty sky), so for a review pass use `--kind hits near_misses`. |
 | `--no-upload` | Skip the upload step; only auto-label the Unassigned batches already in the app. |
 | `--no-label` | Only upload; don't auto-label or move anything to Review. |

@@ -140,8 +140,12 @@ def render_progress(done: int, total: int, start: float, width: int = 28) -> Non
 
 # --------------------------------------------------------------------------- USB move
 
-def move_from_usb(include_today: bool = False) -> None:
-    """Pop up a picker and cut new frames from the USB's date folders into DEST_ROOT."""
+def move_from_usb(include_today: bool = False) -> list[Path]:
+    """Pop up a picker and cut new frames from the USB's date folders into DEST_ROOT.
+
+    Returns the date folders under DEST_ROOT that received at least one frame
+    (empty if nothing was picked, moved or confirmed).
+    """
     try:
         import tkinter as tk
         from tkinter import filedialog, messagebox
@@ -162,7 +166,7 @@ def move_from_usb(include_today: bool = False) -> None:
         initialdir=str(media if media.is_dir() else Path.home()))
     if not source_str:
         print("USB step cancelled - no folder picked.")
-        return
+        return []
 
     source = Path(source_str)
     date_folders = find_date_folders(source)
@@ -172,7 +176,7 @@ def move_from_usb(include_today: bool = False) -> None:
             f"No date folders (e.g. 2026-12-18) were found under:\n\n{source}\n\n"
             "Pick the 'frames' folder from the USB.",
         )
-        return
+        return []
 
     date_folders, held = drop_today(date_folders, include_today)
     held_note = ""
@@ -185,7 +189,7 @@ def move_from_usb(include_today: bool = False) -> None:
             f"The only date folder(s) on the USB are today's, which are still being "
             f"written. Nothing moved.{held_note}",
         )
-        return
+        return []
 
     # One source per kind/camera/date. Two USB folders with the same tail (e.g. a
     # second copy of 'frames' next to the real one) used to both be "new": the
@@ -226,7 +230,7 @@ def move_from_usb(include_today: bool = False) -> None:
             f"Every frame in the {len(up_to_date)} date folder(s) is already in:\n\n{DEST_ROOT}\n\n"
             f"Nothing was moved.{held_note}{dupe_note}",
         )
-        return
+        return []
 
     preview = "\n".join(
         f"  \u2022 {t.relative_to(DEST_ROOT)}  ({len(new)} new"
@@ -247,10 +251,11 @@ def move_from_usb(include_today: bool = False) -> None:
         f"Continue?{held_note}{dupe_note}",
     ):
         print("USB step cancelled.")
-        return
+        return []
 
     total_bytes = sum(p.stat().st_size for _, _, new, _ in plan for p in new)
     moved_files = 0
+    filled: list[Path] = []  # targets that got at least one frame
     failed: list[tuple[Path, Exception]] = []
     done_bytes = 0
     start = last = time.monotonic()
@@ -258,6 +263,7 @@ def move_from_usb(include_today: bool = False) -> None:
     render_progress(done_bytes, total_bytes, start)
     for src, target, new, _ in plan:
         target.mkdir(parents=True, exist_ok=True)
+        before = moved_files
         for f in new:
             size = f.stat().st_size
             dst = target / f.name
@@ -276,6 +282,8 @@ def move_from_usb(include_today: bool = False) -> None:
             if time.monotonic() - last > 0.2:
                 render_progress(done_bytes, total_bytes, start)
                 last = time.monotonic()
+        if moved_files > before:
+            filled.append(target)
         try:
             src.rmdir()  # only succeeds once it's empty
         except OSError:
@@ -299,6 +307,7 @@ def move_from_usb(include_today: bool = False) -> None:
         if len(failed) > 15:
             lines.append(f"  \u2026 and {len(failed) - 15} more")
     (messagebox.showerror if failed else messagebox.showinfo)("USB import finished", "\n".join(lines))
+    return filled
 
 
 # --------------------------------------------------------------------------- upload
@@ -351,8 +360,16 @@ def render_upload(done: int, total: int, imported: int, start: float, msg: str,
 
 
 def upload_to_annotator(base: str, slug: str, kinds: list[str] | None,
-                        include_today: bool = False) -> None:
-    folders = find_date_folders(DEST_ROOT)
+                        include_today: bool = False,
+                        only: list[Path] | None = None) -> list[str]:
+    """Add date folders to the annotator as batches; returns the ids of new batches.
+
+    With `only` (the folders the --USB step just filled), just those are uploaded.
+    Without it, every date folder under DEST_ROOT is - which also re-adds any frames
+    you deleted from the app, since it only remembers what it currently holds.
+    """
+    folders = sorted(only) if only is not None else find_date_folders(DEST_ROOT)
+    new_batches: list[str] = []
     if kinds:
         folders = [f for f in folders if rel_key(f).parts[0] in kinds]
     folders, held = drop_today(folders, include_today)
@@ -362,14 +379,15 @@ def upload_to_annotator(base: str, slug: str, kinds: list[str] | None,
     if not folders:
         where = f"{DEST_ROOT}" + (f" (kinds: {', '.join(kinds)})" if kinds else "")
         print(f"No complete date folders to upload under {where}.")
-        return
+        return new_batches
 
     # Breakdown so you can see what's about to go in (e.g. a big 'negatives' pile).
     by_kind: dict[str, int] = {}
     for f in folders:
         by_kind[rel_key(f).parts[0]] = by_kind.get(rel_key(f).parts[0], 0) + 1
     breakdown = ", ".join(f"{k} {n}" for k, n in sorted(by_kind.items()))
-    print(f"Uploading {len(folders)} date folder(s) to '{slug}' ({breakdown}).")
+    src = "just moved off the USB" if only is not None else f"under {DEST_ROOT}"
+    print(f"Uploading {len(folders)} date folder(s) {src} to '{slug}' ({breakdown}).")
     print("Folders already in the app are skipped automatically.\n")
 
     added_batches = imported_total = already = 0
@@ -401,6 +419,7 @@ def upload_to_annotator(base: str, slug: str, kinds: list[str] | None,
             imported_total += n
             if result.get("batch"):
                 added_batches += 1
+                new_batches.append(result["batch"])
             else:
                 already += 1
         else:
@@ -417,6 +436,7 @@ def upload_to_annotator(base: str, slug: str, kinds: list[str] | None,
             print(f"  \u2022 {name}: {err}")
     if added_batches:
         print()  # the auto-label step (if enabled) follows
+    return new_batches
 
 
 def render_label(done: int, total: int, labelled: int, start: float, msg: str,
@@ -430,8 +450,10 @@ def render_label(done: int, total: int, labelled: int, start: float, msg: str,
 
 
 def autolabel_batches(base: str, slug: str, weights: Path, imgsz: int,
-                      conf: float | None = None) -> None:
+                      conf: float | None = None, only: list[str] | None = None) -> None:
     """Auto-label every batch's unassigned images with the trained model and send to Review.
+
+    With `only` (batch ids, e.g. the ones this run just created), just those batches.
 
     conf (0-1) sets the confidence threshold: only boxes at or above it are kept.
     Left as None, the project's current threshold is used.
@@ -452,7 +474,11 @@ def autolabel_batches(base: str, slug: str, weights: Path, imgsz: int,
 
     by_batch: dict[str, int] = {}
     for im in unassigned:
-        by_batch[im["batch"]] = by_batch.get(im["batch"], 0) + 1
+        if only is None or im["batch"] in only:
+            by_batch[im["batch"]] = by_batch.get(im["batch"], 0) + 1
+    if not by_batch and only is not None:
+        print("\nNo new batches from this run to auto-label. Nothing to do.")
+        return
     if not by_batch:
         print("\nNo unlabelled batches to auto-label - every batch is already in Review "
               "(or beyond). Nothing to do.")
@@ -515,8 +541,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description="Move Pi frames off a USB and/or upload them to the annotator.")
     ap.add_argument("--USB", dest="usb", action="store_true",
-                    help="first pop up a picker for the USB 'frames' folder and cut "
-                         "new date folders into data/feed/frames, then upload")
+                    help="first pop up a picker for the USB 'frames' folder and cut its "
+                         "new frames into data/feed/frames, then upload and auto-label "
+                         "only the folders that just came off the USB")
     ap.add_argument("--project", default=PROJECT_SLUG,
                     help=f"annotator project slug (default: {PROJECT_SLUG})")
     ap.add_argument("--app-url", default=APP_URL,
@@ -540,16 +567,26 @@ def main() -> None:
     args = ap.parse_args()
 
     base = args.app_url.rstrip("/")
+    filled = None  # without --USB: work from everything in data/feed/frames
     if args.usb:
-        move_from_usb(args.include_today)
+        filled = move_from_usb(args.include_today)
+        if not filled and args.upload:
+            # Don't fall back to uploading all of data/feed/frames: that would
+            # re-add every frame deliberately removed from the annotator.
+            print("Nothing new came off the USB, so there is nothing to upload or auto-label.")
+            return
 
     slug = resolve_slug(base, args.project)
     if slug is None:
         return
+    new_batches = None
     if args.upload:
-        upload_to_annotator(base, slug, args.kind, args.include_today)
+        new_batches = upload_to_annotator(base, slug, args.kind, args.include_today, only=filled)
     if args.label:
-        autolabel_batches(base, slug, args.weights, args.imgsz, args.conf)
+        # After a --USB upload, label only the batches it created; otherwise every
+        # unlabelled batch in the app (the --no-upload / plain-upload behaviour).
+        only = new_batches if (args.usb and new_batches is not None) else None
+        autolabel_batches(base, slug, args.weights, args.imgsz, args.conf, only=only)
 
 
 if __name__ == "__main__":
