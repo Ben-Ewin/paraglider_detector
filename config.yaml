@@ -7,10 +7,10 @@ device: null                # null = auto (cuda > cpu); or "cpu", "cuda:0"
 # Decision: an image is positive if ANY listed class has a box >= its threshold.
 # Only the classes listed here can start a session (and so send emails). Remove a line to stop alerting
 # on that class; it is still logged via log_classes, so replay.py can show what a value would have done.
-# Hang glider 0.65: picked by replaying v6 on the Pi's Dec 23-26 frames (0.60 gave a false session).
+# Hang glider 0.60: picked for v7, which scores hang gliders lower than v6 did (v6 ran at 0.65).
 thresholds:                 # keys must match the dataset's class names exactly (case and spaces)
   Paraglider: 0.60
-  Hang glider: 0.65
+  Hang glider: 0.60
 log_classes: [Paraglider, Hang glider]   # max confidence of these is logged every frame
 
 # Sessions, per camera and class (paragliders and hang gliders are counted separately).

@@ -126,7 +126,7 @@ python -m paraglider_detector.monitor --ignore-hours            # run around the
 - **Fetching:** uses a conditional GET (ETag / Last-Modified). An unchanged image costs a 304 with no download,
   so the default 30 s poll never misses a new frame. A truncated JPEG (camera mid-upload), a network error or a
   non-image response is logged as `error` and skipped.
-- **Which classes count:** only the classes listed under `thresholds` (`Paraglider: 0.60`, `Hang glider: 0.65`)
+- **Which classes count:** only the classes listed under `thresholds` (`Paraglider: 0.60`, `Hang glider: 0.60`)
   can start a session and send emails. Both are logged every frame (`log_classes`), so to try other values first,
   see what they would have done: `python replay.py --threshold Paraglider=0.60 --threshold "Hang glider=0.70"`.
 - **Sessions:** paragliders and hang gliders have separate sessions on each camera. A session *starts* when
