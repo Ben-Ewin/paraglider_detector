@@ -392,37 +392,52 @@ yolo export model=models/best.pt format=ncnn imgsz=1024      # -> models/best_nc
 
 ## Open decisions
 
-### Next model version (v6): more hang gliders
+### Next model version (v8): hang gliders at `merewether`
 
-**Deployed: v4** (`models/best.pt`). v5 was trained and A/B-tested against v4 (valid/test frozen identical) and
-**shelved**: adding 164 Strzelecki defocus negatives + 12 Dudley paraglider frames to train only made it more
-conservative (precision up, recall down) with no real-world gain — v4 already fires 0/164 on the Strzelecki
-defocus event and has 0 false positives on held-out feed frames, so those negatives were redundant.
+**Deployed: v7** (`models/best.pt`), with both thresholds at 0.60. Earlier versions:
 
-The remaining weak spot is the **Hang glider** class. Dataset today (v5 export):
+| Version | Outcome |
+|---|---|
+| v4 | Deployed, then replaced by v6 |
+| v5 | Shelved: 164 extra Strzelecki defocus negatives raised precision but cost recall, and v4 already had no false hits on that event |
+| v6 | Deployed: 111 more hang glider instances took hang recall from about 0.4 to 0.8 on v6's own valid/test |
+| v7 | Deployed: added 185 annotated Pi frames from Dec 23–26, trained with the same settings as v6 |
 
-| | Paraglider inst | Hang glider inst | Hang imgs |
-|---|---|---|---|
-| train | 1251 | **50** | 47 |
-| valid | 300 | 20 | 20 |
-| test | 164 | 21 | 21 |
+v7 against v6, each at the thresholds it was deployed with. Cells are images found, then false hits:
 
-That is **P:H ≈ 19:1**, with only 47 hang images in train. Hang recall is ~0.5–0.65 (vs ~0.93 paraglider).
-Plan for v6, in priority order:
+| | v6 paraglider (0.60) | v7 paraglider (0.60) | v6 hang glider (0.65) | v7 hang glider (0.60) |
+|---|---|---|---|---|
+| Valid (1,340 images) | 220/242, 2 | 226/242, 1 | 25/41, 2 | 31/41, 1 |
+| Older test (649) | 109/120, 0 | 108/120, 0 | 22/32, 0 | 25/32, 0 |
+| New Pi test frames (92) | 13/14, 3 | 12/14, 2 | 12/17, 0 | 12/17, 0 |
 
-1. **More real hang frames (the only true fix).** Mine the feed, especially frames where `Hang glider` scored
-   ≥ 0.2 (the Para↔Hang confusion set) and any genuine hang gliders across cameras/dates. Import as a `hang_*`
-   batch, **add to train only** so valid/test stay frozen and v6 stays comparable to v4/v5. Target 50 → 150+
-   hang instances.
-2. **Make the 47 existing hang images count more** (works even before new data): oversample (duplicate the hang
-   train images ~5×), or export `format=segmentation` and train with `copy_paste=0.3` to paste hang canopies onto
-   varied backgrounds (we have polygon masks).
-3. **Config nudge:** raise the classification loss gain (`cls=0.5 → ~1.0`); keep everything else identical to v4/v5.
+v7 scores hang gliders lower than v6 did, so check the threshold again with each new version: at 0.70, v7 finds only
+6 of the 17 in the new Pi test frames.
 
-Evaluate v6 on the frozen valid/test (compare hang recall v4/v5/v6) plus a held-out feed hang check.
-**Caveat:** only 20 valid / 21 test hang instances, so each metric moves in ~5% steps — numbers will be noisy.
-Once feed mining yields plenty, route some new hang frames into valid/test too (a later v7, which breaks the
-frozen comparison at that point).
+**Hang glider** is still the weak class. The v7 dataset:
+
+| | Images | Paraglider inst | Hang glider inst | Hang imgs |
+|---|---|---|---|---|
+| train | 5195 | 1459 | **156** | 144 |
+| valid | 1340 | 346 | 42 | 41 |
+| test | 741 | 201 | 49 | 49 |
+
+**Not yet known:** whether v7 is better at `merewether`. v6 missed some large, clear hang gliders there, having
+trained on only 11 instances from that camera. All the new Merewether hang glider frames went into v7's train split,
+so no unseen ones are left to measure it with. The same goes for the red light at the left edge of that view, which
+caused v6's false hang glider hits after 20:00.
+
+Plan for v8:
+
+1. **More real hang glider frames, mainly from `merewether`.** Mine the feed, especially frames where `Hang glider`
+   scored ≥ 0.2, and include the clear ones the model missed.
+2. **Split by whole camera and day**, never by whether the model got a frame right: sending every miss to train makes
+   the test results look better than the field. Put at least one full Merewether flying day into test.
+3. **If recall is still short,** try one of these at a time (none tried yet): oversample the hang glider train
+   images, train with `copy_paste` on a segmentation export, or raise the classification loss gain (`cls` 0.5 → ~1.0).
+
+Compare v8 with v7 on the same images. **Caveat:** with 41 valid and 49 test hang glider images, each one moves
+recall by 2–2.5%, so small differences are noise.
 
 ### Tiled (overlapping-crop) training and inference: decide after looking at the data
 
