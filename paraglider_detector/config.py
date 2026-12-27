@@ -32,7 +32,7 @@ class EmailConfig:
     username: str = ""
     password_env: str = "PARAGLIDER_SMTP_PASSWORD"   # the password is read from this environment variable
     sender: str = ""                           # defaults to username
-    recipients: list[str] = field(default_factory=list)
+    recipients: dict[str, list[str]] = field(default_factory=dict)   # class name -> who hears about it
     attach_frame: bool = True                  # attach the frame (with boxes drawn) to "session started"
 
 
@@ -155,9 +155,21 @@ def parse_cameras(items) -> list[Camera]:
     return cams
 
 
-def parse_email(raw, where: str) -> EmailConfig:
-    raw = raw or {}
+def parse_email(raw, where: str, classes=None) -> EmailConfig:
+    """``classes``: the valid recipient list names (log_classes), so a typo can't silently mute a list."""
+    raw = dict(raw or {})
     _check_keys(raw, EmailConfig, f"{where}: email")
+    lists = raw.get("recipients") or {}
+    if not isinstance(lists, dict):
+        raise ValueError(f"{where}: email.recipients needs one list per class, e.g. "
+                         "{Paraglider: [a@example.com], Hang glider: [b@example.com]}")
+    lists = {c: people or [] for c, people in lists.items()}
+    for c, people in lists.items():
+        if classes is not None and c not in classes:
+            raise ValueError(f"{where}: email.recipients has unknown class {c!r}; known: {list(classes)}")
+        if not isinstance(people, list) or not all(isinstance(p, str) for p in people):
+            raise ValueError(f"{where}: email.recipients.{c} must be a list of addresses, e.g. [a@example.com]")
+    raw["recipients"] = lists
     return EmailConfig(**raw)
 
 
@@ -165,7 +177,7 @@ def load_email(path: str | Path) -> EmailConfig:
     """Just the email section of a config file (the monitor re-reads it before every email)."""
     path = Path(path)
     raw = yaml.safe_load(path.read_text()) or {}
-    return parse_email(raw.get("email"), str(path))
+    return parse_email(raw.get("email"), str(path), raw.get("log_classes") or Config().log_classes)
 
 
 def load_config(path: str | Path | None = None) -> Config:
@@ -173,7 +185,7 @@ def load_config(path: str | Path | None = None) -> Config:
     raw = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
     _check_keys(raw, Config, str(path))
     raw["cameras"] = parse_cameras(raw.get("cameras"))
-    raw["email"] = parse_email(raw.get("email"), str(path))
+    raw["email"] = parse_email(raw.get("email"), str(path), raw.get("log_classes") or Config().log_classes)
     raw["frames"] = parse_frames(raw.get("frames"), str(path))
     raw["videos"] = parse_videos(raw.get("videos"), str(path))
     cfg = Config(**raw, source=path.resolve() if path.exists() else None)

@@ -166,8 +166,8 @@ class TestConfig(unittest.TestCase):
 
     def test_shipped_config_loads(self):
         cfg = load_config()
-        self.assertEqual(cfg.thresholds, {"Paraglider": 0.60})             # paraglider-only for now
-        self.assertIn("Hang glider", cfg.log_classes)                        # ... but hang gliders are still logged
+        self.assertEqual(cfg.thresholds, {"Paraglider": 0.60, "Hang glider": 0.65})
+        self.assertIn("Hang glider", cfg.log_classes)                        # logged every frame, for replay.py
         self.assertEqual((cfg.min_hits, cfg.hit_window_minutes, cfg.active_hours), (2, 10, "05:00-21:00"))
         self.assertTrue(30 <= cfg.session_end_minutes <= 60)
         self.assertEqual([c.id for c in cfg.cameras], ["merewether", "dudley", "dudley_west", "strzelecki"])
@@ -261,7 +261,7 @@ class TestFetchURL(unittest.TestCase):
         shared = FakeDetect({})
         workers = build_workers(cfg, detect=shared)
         self.assertEqual([w.camera.id for w in workers], ["a", "b"])
-        self.assertEqual([w.trigger.min_hits for w in workers], [2, 3])
+        self.assertEqual([w.triggers["Paraglider"].min_hits for w in workers], [2, 3])
         self.assertEqual(workers[0].chain_thresholds, THRESH)
         self.assertIs(workers[0].chain.stages[3], workers[1].chain.stages[3])
         self.assertIsNot(workers[0].chain.stages[0], workers[1].chain.stages[0])   # own fetcher each
@@ -291,7 +291,7 @@ class MonitorTestBase(unittest.TestCase):
         cam = Camera(id=cam_id, url="", thresholds=thresholds, min_hits=min_hits)
         chain = build_detector(cfg, detect=FakeDetect(table, times), thresholds=cfg.thresholds_for(cam),
                                source_stage=FolderSource(folder), skip_unchanged=True)
-        return CameraWorker(cam, chain, SessionTrigger(**cfg.session_for(cam)), cfg.thresholds_for(cam))
+        return CameraWorker(cam, chain, cfg.session_for(cam), cfg.thresholds_for(cam))
 
     def monitor(self, cfg, workers, events, **kw):
         """Monitor that records (kind, camera, ...) for every session event instead of emailing."""
@@ -322,17 +322,18 @@ class TestMonitor(MonitorTestBase):
         self.monitor(cfg, [self.worker(cfg, "cam", self.frames, self.table)], events).run()
         rows = self.read_log(cfg)
         # stale frame 03 is not logged; the model error is; the session start gets its own row
-        self.assertEqual([r["status"] for r in rows], ["ok", "ok", "ok", "error", "ok", "session_start", "ok"])
+        self.assertEqual([r["status"] for r in rows], ["ok", "ok", "ok", "error", "ok", "ok", "session_start"])
         self.assertEqual({r["camera"] for r in rows}, {"cam"})
-        # 02 hit, 03 stale (ignored), 04 below threshold, error ignored, 06 hit -> 2 hits within 10 min: start on 06
+        # 02 hit, 03 stale (ignored), 04 below threshold, error ignored, 06 is a hang glider (counted separately),
+        # 07 hit -> 2 paraglider hits within 10 min: start on 07
         self.assertEqual([(e.kind, e.camera.id) for e in events], [("start", "cam")])
         ev = events[0]
         self.assertEqual(ev.session.hits, 2)
-        self.assertEqual([d["cls"] for d in ev.detections], ["Hang glider"])
+        self.assertEqual((ev.cls, [d["cls"] for d in ev.detections]), ("Paraglider", ["Paraglider"]))
         self.assertIsNotNone(ev.image)
         self.assertTrue(ev.frame)                          # frame saved, path passed on for the email
-        self.assertEqual(rows[-1]["in_session"], "1")      # 07 is part of the running session
-        self.assertEqual(rows[-1]["hits"], "3")
+        self.assertEqual((rows[-2]["in_session"], rows[-2]["hits"]), ("1", "2"))      # 07 itself
+        self.assertTrue(rows[-1]["note"].startswith("Paraglider: first seen"))
         self.assertIn("model exploded", rows[3]["note"])
         frames = cfg.path(cfg.data_dir) / "frames"
         self.assertEqual(len(list((frames / "hits" / "cam").rglob("*.jpg"))), 3)          # 02, 06, 07
@@ -343,11 +344,11 @@ class TestMonitor(MonitorTestBase):
         by_cam = replay.read_log(cfg.path(cfg.data_dir) / "log.csv", cfg.log_classes)
         pos, ss = replay.simulate(by_cam["cam"], THRESH, 2)
         self.assertEqual(pos, 3)
-        self.assertEqual([Path(s["row"]["note"]).name for s in ss], ["06.jpg"])
+        self.assertEqual([Path(s["row"]["note"]).name for s in ss], ["07.jpg"])
         self.assertTrue(ss[0]["open"])
         _, ss1 = replay.simulate(by_cam["cam"], THRESH, 1)
-        self.assertEqual([Path(s["row"]["note"]).name for s in ss1], ["02.jpg"])
-        # paraglider-only: the hang glider in 06 doesn't count, so the session starts on 07 (02 + 07)
+        self.assertEqual([Path(s["row"]["note"]).name for s in ss1], ["02.jpg", "06.jpg"])
+        self.assertEqual([s["cls"] for s in ss1], ["Paraglider", "Hang glider"])
         _, ss_pg = replay.simulate(by_cam["cam"], {"Paraglider": 0.5}, 2)
         self.assertEqual([Path(s["row"]["note"]).name for s in ss_pg], ["07.jpg"])
 
@@ -397,8 +398,8 @@ class TestMonitor(MonitorTestBase):
         w = self.worker(cfg, "cam", frames, {})
         mon = self.monitor(cfg, [w], events, use_schedule=True, clock=lambda: clock[0])
         self.assertTrue(mon.active_now())
-        w.trigger.update(clock[0] - 120, True, 0.7)
-        w.trigger.update(clock[0] - 60, True, 0.8)
+        w.triggers["Paraglider"].update(clock[0] - 120, True, 0.7)
+        w.triggers["Paraglider"].update(clock[0] - 60, True, 0.8)
         clock[0] = datetime(2026, 12, 18, 21, 0).timestamp()
         self.assertFalse(mon.active_now())
         self.assertFalse(mon.active_now())                 # still night: no second email
@@ -558,7 +559,7 @@ class TestMonitor(MonitorTestBase):
         cfg = self.cfg()
         cam = Camera(id="cam", url="")
         chain = build_detector(cfg, source_stage=FolderSource(self.frames), skip_unchanged=True, collect_only=True)
-        Monitor(cfg, [CameraWorker(cam, chain, SessionTrigger())], collect_only=True, use_schedule=False).run()
+        Monitor(cfg, [CameraWorker(cam, chain)], collect_only=True, use_schedule=False).run()
         rows = self.read_log(cfg)
         self.assertEqual(len(rows), 6)                     # 7 frames, one stale
         self.assertEqual({r["status"] for r in rows}, {"collected"})
@@ -591,6 +592,24 @@ class TestCamerasAreIndependent(MonitorTestBase):
         self.assertEqual(len(replay.simulate(by_cam["a"], THRESH, 2)[1]), 1)
         self.assertEqual(len(replay.simulate(by_cam["b"], THRESH, 2)[1]), 0)
 
+    def test_classes_have_separate_sessions(self):
+        # a hang glider arriving during a paraglider session gets its own start event (and so its own email)
+        names = ["f1", "f2", "f3", "f4"]
+        frames = self.folder("mix", list(zip(names, ["red", "green", "blue", "white"])))
+        p, h = ("Paraglider", 0.9), ("Hang glider", 0.8)
+        cfg = self.cfg(min_hits=2)
+        events = []
+        mon = self.monitor(cfg, [self.worker(cfg, "cam", frames, {"f1": [p], "f2": [p], "f3": [p, h], "f4": [p, h]})],
+                           events)
+        mon.run()
+        mon.close_sessions("night")
+        self.assertEqual([(e.kind, e.cls, e.session.hits, e.session.peak_conf) for e in events],
+                         [("start", "Paraglider", 2, 0.9), ("start", "Hang glider", 2, 0.8),
+                          ("end", "Paraglider", 4, 0.9), ("end", "Hang glider", 2, 0.8)])
+        self.assertEqual([d["cls"] for d in events[1].detections], ["Hang glider"])
+        ss = replay.simulate(replay.read_log(cfg.path(cfg.data_dir) / "log.csv", cfg.log_classes)["cam"], THRESH, 2)[1]
+        self.assertEqual([(s["cls"], s["hits"]) for s in ss], [("Paraglider", 4), ("Hang glider", 2)])
+
     def test_per_camera_threshold_and_min_hits(self):
         a = self.folder("a", [("a1", "red"), ("a2", "green")])
         b = self.folder("b", [("b1", "red"), ("b2", "green")])
@@ -614,12 +633,13 @@ class TestEmail(unittest.TestCase):
                     end_reason="" if kind == "start" else "no detections for 45 min")
         img = Image.new("RGB", (400, 300), "skyblue")
         dets = [{"cls": "Paraglider", "conf": 0.83, "xyxy": [100, 100, 140, 120]}]
-        return notify_mod.SessionEvent(kind, cam, s, ["Paraglider"], img if kind == "start" else None,
+        return notify_mod.SessionEvent(kind, cam, s, "Paraglider", img if kind == "start" else None,
                                        dets if kind == "start" else [], "frames/merewether/x.jpg")
 
     def email(self, **kw):
         return EmailConfig(**{"enabled": True, "username": "me@example.com",
-                              "recipients": ["a@example.com", "b@example.com"], **kw})
+                              "recipients": {"Paraglider": ["a@example.com", "b@example.com"],
+                                             "Hang glider": ["h@example.com"]}, **kw})
 
     def test_start_message(self):
         msg = notify_mod.build_message(self.event("start"), self.email())
@@ -638,7 +658,7 @@ class TestEmail(unittest.TestCase):
 
     def test_end_message(self):
         msg = notify_mod.build_message(self.event("end"), self.email())
-        self.assertEqual(msg["Subject"], "Session over at Merewether (14:26-15:20)")
+        self.assertEqual(msg["Subject"], "Paraglider session over at Merewether (14:26-15:20)")
         text = msg.get_body(("plain",)).get_content()
         self.assertIn("no detections for 45 min", text)
         self.assertIn("about 54 min", text)
@@ -647,7 +667,7 @@ class TestEmail(unittest.TestCase):
     def test_config_checks(self):
         notify_mod.check_email_config(EmailConfig())                     # disabled: nothing required
         with self.assertRaisesRegex(ValueError, "recipients"):
-            notify_mod.check_email_config(self.email(recipients=[]))
+            notify_mod.check_email_config(self.email(recipients={"Paraglider": [], "Hang glider": []}))
         env = "PARAGLIDER_TEST_PW_UNSET"
         os.environ.pop(env, None)
         with self.assertRaisesRegex(ValueError, env):
@@ -689,6 +709,29 @@ class TestEmail(unittest.TestCase):
         self.assertEqual(sent, [])
 
 
+    def test_each_class_emails_its_own_list(self):
+        from dataclasses import replace
+        from unittest import mock
+        hang = replace(self.event(), cls="Hang glider")
+        cfg = Config(email=self.email(password_env="PARAGLIDER_TEST_PW"))
+        with mock.patch.object(notify_mod, "send") as send:
+            notify_mod.Notifier(cfg)(self.event())
+            notify_mod.Notifier(cfg)(hang)
+            cfg.email.recipients["Hang glider"] = []                    # empty list: nobody is emailed
+            notify_mod.Notifier(cfg)(hang)
+        self.assertEqual([(c.args[0]["To"], c.args[0]["Subject"]) for c in send.call_args_list],
+                         [("a@example.com, b@example.com", "Paragliders spotted at Merewether (14:30)"),
+                          ("h@example.com", "Hang gliders spotted at Merewether (14:30)")])
+
+    def test_recipient_lists_are_checked(self):
+        from paraglider_detector.config import parse_email
+        classes = ["Paraglider", "Hang glider"]
+        ok = parse_email({"recipients": {"Paraglider": ["a@example.com"], "Hang glider": None}}, "x", classes)
+        self.assertEqual(ok.recipients, {"Paraglider": ["a@example.com"], "Hang glider": []})
+        for bad in (["a@example.com"], {"Hangglider": ["a@example.com"]}, {"Paraglider": "a@example.com"}):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_email({"recipients": bad}, "x", classes)
+
     def test_notifier_rereads_email_settings(self):
         to = []
 
@@ -708,7 +751,7 @@ class TestEmail(unittest.TestCase):
 
         def write(recipients, enabled="true"):
             path.write_text(f"email:\n  enabled: {enabled}\n  username: me@example.com\n"
-                            f"  password_env: PARAGLIDER_TEST_PW\n  recipients: {recipients}\n")
+                            f"  password_env: PARAGLIDER_TEST_PW\n  recipients: {{Paraglider: {recipients}}}\n")
 
         write("[a@example.com]")
         n = notify_mod.Notifier(load_config(path), smtp_factory=FakeSMTP)

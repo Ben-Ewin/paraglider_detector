@@ -34,7 +34,7 @@ import shutil
 import signal
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
@@ -43,7 +43,7 @@ from . import build_detector, load_config, make_detect
 from .chain import Chain, Context
 from . import video
 from .config import FRAME_KINDS, Camera, Config, in_hours, load_live, next_start
-from .notify import Notifier, SessionEvent, check_email_config, send, build_message
+from .notify import Notifier, SessionEvent, build_message, check_email_config, describe_recipients, send
 from .trigger import Session, SessionTrigger
 
 log = logging.getLogger("paraglider_detector")
@@ -63,8 +63,9 @@ def _ext(data: bytes) -> str:
 class CameraWorker:
     camera: Camera
     chain: Chain
-    trigger: SessionTrigger
+    session: dict = field(default_factory=dict)  # SessionTrigger keyword arguments (Config.session_for)
     chain_thresholds: dict[str, float] = None    # the classes (and thresholds) that count as a hit
+    triggers: dict[str, SessionTrigger] = field(init=False)   # one per class: each has its own sessions + emails
     stale_polls: int = 0
     exhausted: bool = False
 
@@ -72,6 +73,16 @@ class CameraWorker:
         if self.chain_thresholds is None:
             decide = next((s for s in self.chain.stages if hasattr(s, "thresholds")), None)
             self.chain_thresholds = dict(decide.thresholds) if decide else {}
+        self.triggers = {c: SessionTrigger(**self.session) for c in self.chain_thresholds}
+
+    @property
+    def active(self) -> bool:
+        return any(t.active for t in self.triggers.values())
+
+    @property
+    def hits(self) -> int:
+        """The furthest-along class's hits (running session first), for the log and the review video."""
+        return max(((t.active, t.hits) for t in self.triggers.values()), default=(False, 0))[1]
 
 
 class Monitor:
@@ -238,17 +249,18 @@ class Monitor:
         return removed
 
     # ------------------------------------------------------------------ sessions
-    def _emit(self, w: CameraWorker, kind: str, s: Session, ctx: Context | None = None, frame: str = "") -> None:
+    def _emit(self, w: CameraWorker, cls: str, kind: str, s: Session, ctx: Context | None = None, frame: str = "") -> None:
         row = {k: "" for k in self.fields}
         t = s.confirmed if kind == "start" else (s.ended or self.clock())
         row.update(time=datetime.fromtimestamp(t).isoformat(timespec="seconds"), camera=w.camera.id,
                    status=f"session_{kind}", in_session=int(kind == "start"), hits=s.hits, frame=frame,
-                   note=(f"first seen {datetime.fromtimestamp(s.started):%H:%M:%S}" if kind == "start"
-                         else f"{s.end_reason}; last seen {datetime.fromtimestamp(s.last_seen):%H:%M:%S}"))
+                   note=f"{cls}: " + (f"first seen {datetime.fromtimestamp(s.started):%H:%M:%S}" if kind == "start"
+                                       else f"{s.end_reason}; last seen {datetime.fromtimestamp(s.last_seen):%H:%M:%S}"))
         self._write_row(row)
-        ev = SessionEvent(kind=kind, camera=w.camera, session=replace(s), classes=list(w.chain_thresholds),  # session: a snapshot
+        ev = SessionEvent(kind=kind, camera=w.camera, session=replace(s), cls=cls,  # session: a snapshot
                           image=ctx.image if ctx is not None else None,
-                          detections=list(ctx.result.get("detections", [])) if ctx is not None else [],
+                          detections=[d for d in ctx.result.get("detections", []) if d["cls"] == cls]
+                          if ctx is not None else [],
                           frame=frame)
         try:
             self.notify(ev)
@@ -256,17 +268,19 @@ class Monitor:
             log.exception("[%s] notify failed", w.camera.id)
 
     def _check_end(self, w: CameraWorker, t: float) -> None:
-        s = w.trigger.check(t)
-        if s:
-            self._emit(w, "end", s)
+        for cls, trig in w.triggers.items():
+            s = trig.check(t)
+            if s:
+                self._emit(w, cls, "end", s)
 
     def close_sessions(self, reason: str) -> None:
         """End every open session now (sends 'session over'), e.g. when the active hours end."""
         now = self.clock()
         for w in self.workers:
-            s = w.trigger.close(now, reason)
-            if s:
-                self._emit(w, "end", s)
+            for cls, trig in w.triggers.items():
+                s = trig.close(now, reason)
+                if s:
+                    self._emit(w, cls, "end", s)
 
     # ------------------------------------------------------------------ one camera, one poll
     def poll(self, w: CameraWorker) -> dict | None:
@@ -279,7 +293,7 @@ class Monitor:
         except Exception as e:  # noqa: BLE001 - a bad frame must never kill the monitor
             log.error("[%s] frame failed: %s: %s", cam.id, type(e).__name__, e)
             row.update(time=datetime.now().isoformat(timespec="seconds"), status="error",
-                       note=f"{type(e).__name__}: {e}"[:300], in_session=int(w.trigger.active), hits=w.trigger.hits)
+                       note=f"{type(e).__name__}: {e}"[:300], in_session=int(w.active), hits=w.hits)
             self._write_row(row)
             self._check_end(w, self.clock())
             return row
@@ -309,19 +323,22 @@ class Monitor:
 
         r = ctx.result
         self._check_end(w, ctx.timestamp)
-        conf = max((r["max_conf"].get(c, 0.0) for c in w.chain_thresholds), default=0.0)
-        started = w.trigger.update(ctx.timestamp, r["detected"], conf)
-        row.update(status="ok", detected=int(r["detected"]), in_session=int(w.trigger.active),
-                   hits=w.trigger.hits, n_detections=len(ctx.detections), detections=json.dumps(ctx.detections),
+        started = {}
+        for cls, trig in w.triggers.items():
+            conf = r["max_conf"].get(cls, 0.0)
+            started[cls] = trig.update(ctx.timestamp, conf >= w.chain_thresholds[cls], conf)
+        row.update(status="ok", detected=int(r["detected"]), in_session=int(w.active),
+                   hits=w.hits, n_detections=len(ctx.detections), detections=json.dumps(ctx.detections),
                    **{f"max_conf_{c}": f"{v:.4f}" for c, v in r["max_conf"].items()})
         row["frame"] = self._save_frame(cam, ctx)
         self._write_row(row)
 
         log.info("[%s] detected=%s session=%s hits=%d max_conf=%s", cam.id, r["detected"],
-                 "yes" if w.trigger.active else "no", w.trigger.hits,
+                 "yes" if w.active else "no", w.hits,
                  {c: round(v, 2) for c, v in r["max_conf"].items()})
-        if started:
-            self._emit(w, "start", started, ctx, row["frame"])
+        for cls, s in started.items():
+            if s:
+                self._emit(w, cls, "start", s, ctx, row["frame"])
         return row
 
     def tick(self) -> bool:
@@ -383,7 +400,7 @@ def describe_videos(v) -> str:
 
 
 def build_workers(cfg: Config, collect_only: bool = False, detect=None) -> list[CameraWorker]:
-    """One chain + trigger per camera; a single Detect (model) shared by all of them.
+    """One chain (and one trigger per class) per camera; a single Detect (model) shared by all of them.
 
     Detection runs on enabled cameras only; collect_only fetches every camera in cfg.cameras
     (a disabled camera can still supply training frames, e.g. negatives).
@@ -397,7 +414,7 @@ def build_workers(cfg: Config, collect_only: bool = False, detect=None) -> list[
         chain=build_detector(cfg, detect=detect, thresholds=cfg.thresholds_for(cam),
                              source_stage=FetchURL(cam.url, timeout=cfg.fetch_timeout),
                              skip_unchanged=True, collect_only=collect_only),
-        trigger=SessionTrigger(**cfg.session_for(cam)),
+        session=cfg.session_for(cam),
         chain_thresholds=cfg.thresholds_for(cam),
     ) for cam in cams]
 
@@ -412,7 +429,7 @@ def main(argv=None) -> None:
     ap.add_argument("--max-ticks", type=int)
     ap.add_argument("--collect-only", action="store_true", help="no model: just save every new frame")
     ap.add_argument("--ignore-hours", action="store_true", help="run around the clock (ignore active_hours)")
-    ap.add_argument("--test-email", action="store_true", help="send one sample 'session started' email and exit")
+    ap.add_argument("--test-email", action="store_true", help="send one sample 'session started' email to each list and exit")
     args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -425,10 +442,13 @@ def main(argv=None) -> None:
         check_email_config(cfg.email)
         now = time.time()
         cam = Camera(id="test", url="", name="Test camera")
-        ev = SessionEvent("start", cam, Session(started=now - 120, confirmed=now, last_seen=now, hits=2,
-                                                peak_conf=0.8), classes=list(cfg.thresholds))
-        send(build_message(ev, cfg.email), cfg.email)
-        log.info("test email sent to %s", ", ".join(cfg.email.recipients))
+        for cls, people in cfg.email.recipients.items():
+            if not people:
+                continue
+            ev = SessionEvent("start", cam, Session(started=now - 120, confirmed=now, last_seen=now, hits=2,
+                                                    peak_conf=0.8), cls=cls)
+            send(build_message(ev, cfg.email), cfg.email)
+            log.info("%s test email sent to %s", cls, ", ".join(people))
         return
     if not args.collect_only:
         check_email_config(cfg.email)
@@ -441,7 +461,7 @@ def main(argv=None) -> None:
         cam = Camera(id="test", url="", name=f"folder {value}")
         workers = [CameraWorker(cam, build_detector(cfg, source_stage=FolderSource(cfg.path(value)),
                                                     skip_unchanged=True, collect_only=args.collect_only),
-                                SessionTrigger(**cfg.session_for(cam)), cfg.thresholds_for(cam))]
+                                cfg.session_for(cam), cfg.thresholds_for(cam))]
     else:
         if args.camera:
             known = {c.id for c in cfg.cameras}
@@ -456,8 +476,8 @@ def main(argv=None) -> None:
 
     for w in workers:
         log.info("[%s] %s  thresholds=%s  session: %d hits within %g min, ends after %g min quiet",
-                 w.camera.id, w.camera.url or w.camera.name, w.chain_thresholds, w.trigger.min_hits,
-                 w.trigger.window_s / 60, w.trigger.end_after_s / 60)
+                 w.camera.id, w.camera.url or w.camera.name, w.chain_thresholds, w.session["min_hits"],
+                 w.session["window_s"] / 60, w.session["end_after_s"] / 60)
     use_schedule = not (args.ignore_hours or args.source)
     if not args.collect_only:
         log.info("frames: %s", describe_frames(cfg.frames))
@@ -465,7 +485,7 @@ def main(argv=None) -> None:
     log.info("polling %d camera(s) every %ss%s, %s, email %s", len(workers), cfg.interval,
              " (collect only, no model)" if args.collect_only else "",
              f"active {cfg.active_hours}" if use_schedule and cfg.active_hours else "around the clock",
-             "on -> " + ", ".join(cfg.email.recipients) if cfg.email.enabled else "off (log only)")
+             "on -> " + describe_recipients(cfg.email) if cfg.email.enabled else "off (log only)")
     mon = Monitor(cfg, workers, collect_only=args.collect_only, use_schedule=use_schedule)
 
     def _stop(signum, frame):              # systemctl stop / restart sends SIGTERM: stop like Ctrl-C
@@ -474,7 +494,7 @@ def main(argv=None) -> None:
     try:
         mon.run(args.max_ticks)
     except KeyboardInterrupt:
-        open_ = [w.camera.id for w in workers if w.trigger.active]
+        open_ = [w.camera.id for w in workers if w.active]
         log.info("stopped%s", f" (sessions still open, no 'over' email sent: {open_})" if open_ else "")
 
 

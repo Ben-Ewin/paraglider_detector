@@ -116,7 +116,7 @@ python -m paraglider_detector.monitor                          # all enabled cam
 python -m paraglider_detector.monitor --camera strzelecki       # just one (repeatable)
 python -m paraglider_detector.monitor --collect-only            # no model needed: save new frames from ALL cameras
 python -m paraglider_detector.monitor --source folder:some/frames --interval 0   # dry run on saved images
-python -m paraglider_detector.monitor --test-email              # send one sample email and exit
+python -m paraglider_detector.monitor --test-email              # send a sample email to each list and exit
 python -m paraglider_detector.monitor --ignore-hours            # run around the clock
 ```
 
@@ -126,12 +126,11 @@ python -m paraglider_detector.monitor --ignore-hours            # run around the
 - **Fetching:** uses a conditional GET (ETag / Last-Modified). An unchanged image costs a 304 with no download,
   so the default 30 s poll never misses a new frame. A truncated JPEG (camera mid-upload), a network error or a
   non-image response is logged as `error` and skipped.
-- **Which classes count:** only the classes listed under `thresholds` (currently just `Paraglider: 0.60`).
-  `Hang glider` is still logged every frame (`log_classes`), so to add it later: check what it would have done
-  with `python replay.py --threshold Paraglider=0.60 --threshold "Hang glider=0.45"`, then add
-  `Hang glider: 0.45` under `thresholds`. No code changes needed.
-- **Sessions:** a session *starts* when `min_hits` (2) positive frames arrive within `hit_window_minutes` (10)
-  from the same camera. They need not be consecutive: gliders drift in and out of view, while a bird or plane
+- **Which classes count:** only the classes listed under `thresholds` (`Paraglider: 0.60`, `Hang glider: 0.65`)
+  can start a session and send emails. Both are logged every frame (`log_classes`), so to try other values first,
+  see what they would have done: `python replay.py --threshold Paraglider=0.60 --threshold "Hang glider=0.70"`.
+- **Sessions:** paragliders and hang gliders have separate sessions on each camera. A session *starts* when
+  `min_hits` (2) frames with that class arrive within `hit_window_minutes` (10) from the same camera. They need not be consecutive: gliders drift in and out of view, while a bird or plane
   rarely shows up twice that close together. While it lasts, nothing more is sent. It *ends* after
   `session_end_minutes` (45) with no positive frame, or when the active hours end. Unchanged images and errors
   don't count as hits or misses, but a session still ends if a camera goes quiet. A warning is logged if a
@@ -139,7 +138,9 @@ python -m paraglider_detector.monitor --ignore-hours            # run around the
 - **Active hours:** `active_hours: "05:00-21:00"` (local time). Outside them nothing is fetched or run; an open
   session gets its "session over" email at 21:00. `null` or `--ignore-hours` runs around the clock.
 - **Email:** one "Paragliders spotted at <camera>" email when a session starts (with the frame attached, boxes
-  drawn) and one "Session over" email when it ends. Fill in `config.yaml → email`, put the SMTP password in the
+  drawn) and one "Paraglider session over" email when it ends (the same for hang gliders). `recipients:` has one
+  list per class, `Paraglider: [...]` and `Hang glider: [...]`; someone on both gets an email for each, and `[]`
+  sends none for that class. Fill in `config.yaml → email`, put the SMTP password in the
   environment (`export PARAGLIDER_SMTP_PASSWORD=...`; for Gmail an App Password), set `enabled: true` and check
   with `--test-email`. With email off, events are only logged. The `email:` section is re-read before every email,
   so recipients etc. can be changed without restarting (a broken edit is ignored, with a warning in the log).

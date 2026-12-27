@@ -5,14 +5,16 @@ floor: 0.10                 # model returns every box above this; the real cut-o
 device: null                # null = auto (cuda > cpu); or "cpu", "cuda:0"
 
 # Decision: an image is positive if ANY listed class has a box >= its threshold.
-# Only the classes listed here can start a session. To also alert on hang gliders, add a line
-#   Hang glider: 0.45
-# (it is logged either way via log_classes, so replay.py can show what it would have done first).
+# Only the classes listed here can start a session (and so send emails). Remove a line to stop alerting
+# on that class; it is still logged via log_classes, so replay.py can show what a value would have done.
+# Hang glider 0.65: picked by replaying v6 on the Pi's Dec 23-26 frames (0.60 gave a false session).
 thresholds:                 # keys must match the dataset's class names exactly (case and spaces)
   Paraglider: 0.60
+  Hang glider: 0.65
 log_classes: [Paraglider, Hang glider]   # max confidence of these is logged every frame
 
-# Sessions, per camera. A session STARTS (one "spotted" email) when min_hits positive frames arrive
+# Sessions, per camera and class (paragliders and hang gliders are counted separately).
+# A session STARTS (one "spotted" email) when min_hits positive frames arrive
 # within hit_window_minutes - they need not be consecutive, gliders drift in and out of view, while a
 # bird or plane rarely shows up twice that close together. It ENDS (one "session over" email) after
 # session_end_minutes with no positive frame, or when the active hours end.
@@ -90,5 +92,9 @@ email:
   username: "paraglider099@gmail.com"              # the account you send from, e.g. your Gmail address
   password_env: PARAGLIDER_SMTP_PASSWORD   # the NAME of the environment variable holding the password - not the password
   sender: ""                # defaults to username
-  recipients: ["r4th3rb3h1k1ng@gmail.com", "changed.dave@pm.me"]            # e.g. [you@example.com]
+  # One list per class (names as in `thresholds`). Each class has its own sessions and emails, so someone
+  # on both lists gets one email for each. [] = no emails for that class.
+  recipients:
+    Paraglider: ["r4th3rb3h1k1ng@gmail.com", "changed.dave@pm.me"]
+    Hang glider: ["r4th3rb3h1k1ng@gmail.com"]
   attach_frame: true        # attach the frame with the detections boxed to the "spotted" email

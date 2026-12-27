@@ -1,4 +1,4 @@
-"""Stateful session trigger that sits outside the (stateless) chain. One per camera."""
+"""Stateful session trigger that sits outside the (stateless) chain. One per camera and class."""
 from __future__ import annotations
 
 from collections import deque

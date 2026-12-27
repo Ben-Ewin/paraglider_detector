@@ -28,9 +28,9 @@ class SessionEvent:
     kind: str                       # "start" | "end"
     camera: Camera
     session: Session
-    classes: list[str]              # the classes that can trigger (config thresholds), e.g. ["Paraglider"]
+    cls: str                        # the class this session is for, e.g. "Paraglider": picks the recipient list
     image: Any = None               # start only: PIL image of the frame that confirmed the session
-    detections: list[dict] = field(default_factory=list)   # start only: boxes above threshold in that frame
+    detections: list[dict] = field(default_factory=list)   # start only: this class's boxes above threshold in that frame
     frame: str = ""                 # start only: saved frame path (relative to data_dir), if saved
 
 
@@ -38,21 +38,17 @@ def _hm(t: float | None) -> str:
     return datetime.fromtimestamp(t).strftime("%H:%M") if t else "?"
 
 
-def _what(classes: list[str]) -> str:
-    return " / ".join(c.lower() + "s" for c in classes) or "gliders"
-
-
 def subject(ev: SessionEvent) -> str:
     cam = ev.camera.name or ev.camera.id
     if ev.kind == "start":
-        return f"{_what(ev.classes).capitalize()} spotted at {cam} ({_hm(ev.session.confirmed)})"
-    return f"Session over at {cam} ({_hm(ev.session.started)}-{_hm(ev.session.last_seen)})"
+        return f"{ev.cls}s spotted at {cam} ({_hm(ev.session.confirmed)})"
+    return f"{ev.cls} session over at {cam} ({_hm(ev.session.started)}-{_hm(ev.session.last_seen)})"
 
 
 def body(ev: SessionEvent) -> str:
     s, cam = ev.session, ev.camera
     if ev.kind == "start":
-        lines = [f"{_what(ev.classes).capitalize()} detected on the {cam.name or cam.id} camera.",
+        lines = [f"{ev.cls}s detected on the {cam.name or cam.id} camera.",
                  "",
                  f"First seen:       {_hm(s.started)}",
                  f"Confirmed:        {_hm(s.confirmed)} ({s.hits} frames with detections)",
@@ -61,7 +57,7 @@ def body(ev: SessionEvent) -> str:
             lines.append("In this frame:    " + ", ".join(f"{d['cls']} {d['conf']:.2f}" for d in ev.detections))
     else:
         mins = max(0, round((s.last_seen - s.started) / 60))
-        lines = [f"The session on the {cam.name or cam.id} camera is over: {s.end_reason}.",
+        lines = [f"The {ev.cls.lower()} session on the {cam.name or cam.id} camera is over: {s.end_reason}.",
                  "",
                  f"First seen:       {_hm(s.started)}",
                  f"Last seen:        {_hm(s.last_seen)} (about {mins} min)",
@@ -94,7 +90,7 @@ def build_message(ev: SessionEvent, email: EmailConfig) -> EmailMessage:
     msg = EmailMessage()
     msg["Subject"] = subject(ev)
     msg["From"] = email.sender or email.username
-    msg["To"] = ", ".join(email.recipients)
+    msg["To"] = ", ".join(email.recipients[ev.cls])
     msg.set_content(body(ev))
     if ev.kind == "start" and email.attach_frame and ev.image is not None:
         name = f"{ev.camera.id}_{datetime.fromtimestamp(ev.session.confirmed):%Y%m%d_%H%M}.jpg"
@@ -103,12 +99,16 @@ def build_message(ev: SessionEvent, email: EmailConfig) -> EmailMessage:
     return msg
 
 
+def describe_recipients(email: EmailConfig) -> str:
+    return "; ".join(f"{c}: {', '.join(p) or 'nobody'}" for c, p in email.recipients.items()) or "nobody"
+
+
 def check_email_config(email: EmailConfig) -> None:
     """Raise ValueError if email is enabled but can't work. Called at monitor start-up."""
     if not email.enabled:
         return
     missing = [k for k in ("smtp_host", "username") if not getattr(email, k)]
-    if not email.recipients:
+    if not any(email.recipients.values()):
         missing.append("recipients")
     if missing:
         raise ValueError(f"email is enabled but {missing} not set in config.yaml")
@@ -158,13 +158,18 @@ class Notifier:
             return self.email
         if email != self.email:
             log.info("email settings reloaded: %s -> %s", "on" if email.enabled else "off",
-                     ", ".join(email.recipients) or "-")
+                     describe_recipients(email))
         self.email = email
         return email
 
     def __call__(self, ev: SessionEvent) -> None:
         log.warning("SESSION %s [%s] %s", ev.kind.upper(), ev.camera.id, subject(ev))
         email = self.reload()
-        if email.enabled:
-            send(build_message(ev, email), email, self.smtp_factory)
-            log.info("[%s] emailed %s", ev.camera.id, ", ".join(email.recipients))
+        if not email.enabled:
+            return
+        people = email.recipients.get(ev.cls)
+        if not people:
+            log.info("[%s] nobody on the %s email list: not emailed", ev.camera.id, ev.cls)
+            return
+        send(build_message(ev, email), email, self.smtp_factory)
+        log.info("[%s] emailed %s", ev.camera.id, ", ".join(people))

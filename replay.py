@@ -5,7 +5,7 @@
     python replay.py --threshold Paraglider=0.60 --threshold "Hang glider=0.45"   # what adding hang gliders would do
     python replay.py --sweep                             # per camera: threshold x min_hits -> sessions
 
-Each camera is simulated with its own SessionTrigger, exactly as the monitor does, using the frame
+Each camera and class is simulated with its own SessionTrigger, exactly as the monitor does, using the frame
 times in the log. Lists every session that would have been emailed (with the frame to look at), so you
 can check them by eye. Gaps in the log (night, monitor not running) simply end a session.
 """
@@ -35,26 +35,25 @@ def read_log(path: Path, classes) -> dict[str, list[dict]]:
 
 def simulate(rows, thresholds: dict[str, float], min_hits: int = 2, window_s: float = 600,
              end_after_s: float = 2700):
-    """One camera's rows -> (positive frame count, sessions).
+    """One camera's rows -> (positive frame count, sessions in the order they were emailed).
 
-    Each session is a dict: started / confirmed / last_seen (times), hits, peak_conf, row (the row that
+    Each session is a dict: cls (the class it is for), started / confirmed / last_seen (times), hits, peak_conf, row (the row that
     confirmed it, i.e. when the 'spotted' email would have gone out), open (still running at end of log).
     """
-    trig = SessionTrigger(min_hits, window_s, end_after_s)
-    positives, sessions, rows_of = 0, [], {}
+    trigs = {c: SessionTrigger(min_hits, window_s, end_after_s) for c in thresholds}
+    positives, sessions = 0, []
     for r in rows:
-        trig.check(r["t"])
-        det = is_detected(r["max_conf"], thresholds)
-        positives += det
-        conf = max((r["max_conf"].get(c, 0.0) for c in thresholds), default=0.0)
-        s = trig.update(r["t"], det, conf)
-        if s:
-            sessions.append(s)
-            rows_of[id(s)] = r
+        positives += is_detected(r["max_conf"], thresholds)
+        for c, trig in trigs.items():
+            trig.check(r["t"])
+            conf = r["max_conf"].get(c, 0.0)
+            s = trig.update(r["t"], conf >= thresholds[c], conf)
+            if s:
+                sessions.append((c, s, r))
     out = []
-    for s in sessions:
-        out.append({"started": s.started, "confirmed": s.confirmed, "last_seen": s.last_seen, "hits": s.hits,
-                    "peak_conf": s.peak_conf, "row": rows_of[id(s)], "open": s is trig.session})
+    for c, s, r in sessions:
+        out.append({"cls": c, "started": s.started, "confirmed": s.confirmed, "last_seen": s.last_seen, "hits": s.hits,
+                    "peak_conf": s.peak_conf, "row": r, "open": s is trigs[c].session})
     return positives, out
 
 
@@ -127,7 +126,7 @@ def main():
             r = s["row"]
             where = data_dir / r["frame"] if r["frame"] else r["note"]
             mins = round((s["last_seen"] - s["started"]) / 60)
-            print(f"  emailed {_hm(s['confirmed'])}  first seen {_hm(s['started'])[11:]}  last seen "
+            print(f"  {s['cls']}: emailed {_hm(s['confirmed'])}  first seen {_hm(s['started'])[11:]}  last seen "
                   f"{_hm(s['last_seen'])[11:]} ({mins} min, {s['hits']} frames, best {s['peak_conf']:.2f})"
                   f"{'  [still open at end of log]' if s['open'] else ''}\n      {where}")
         print()
