@@ -350,21 +350,36 @@ Restarting during a flying session forgets that session (no "session over" email
 if gliders are still up), so restart when nothing is flying or after 21:00.
 
 **Getting frames off the Pi** (to retrain on them): plug in a USB and run `export_usb_frames.py` on the Pi. It
-copies `data/feed/frames/<kind>/<camera>/<date>/` for a date or date range to the USB, under `frames/`; then on the
+copies `data/feed/frames/<kind>/<camera>/<date>/` for a date or date range (optionally only some kinds and
+cameras) to the USB, under `frames/`; then on the
 annotator machine run `python import_usb_frames.py --USB`, pick that `frames` folder, and it moves the new folders into
 the annotator, uploads them and auto-labels them. Exporting needs the desktop (it uses Tk: `sudo apt install python3-tk`)
 unless you give both a date and `--dest`:
 
 ```bash
-python export_usb_frames.py                             # popup: tick dates, kinds, and where to copy to
+python export_usb_frames.py                             # popup: tick dates, kinds, cameras, and where to copy to
 python export_usb_frames.py --date 2026-12-21 --dest /media/$USER/USB      # one day, no popup (asks y/N)
 python export_usb_frames.py --from 2026-12-20 --to 2026-12-22 --kind hits near_misses --dest /media/$USER/USB --yes
+python export_usb_frames.py --date 2026-12-21 --camera dudley strzelecki --dest /media/$USER/USB   # only these sites
 ```
+
+| Option | What it does |
+|---|---|
+| `--date D` / `--from D --to D` | One day, or a range (`YYYY-MM-DD`). Without one, the popup opens on the latest day. |
+| `--kind hits near_misses negatives collected` | Limit to these kinds (default: all). |
+| `--camera dudley merewether strzelecki` | Limit to these cameras / locations (default: all). Names are the camera folders on the Pi; an unknown name is refused with the list of cameras that have frames. |
+| `--dest PATH` | Where to copy to (a `frames/` folder is made inside it, unless it is already called `frames`). With a date as well, no popup is shown. |
+| `--yes` | Don't ask for confirmation (no-popup mode only). |
+
+The popup has the same choices: the dates on the Pi, a checkbox per kind, a checkbox per camera (built from the
+camera folders present, so a new site appears by itself; ticked by default, or only the `--camera` ones if given),
+and the destination.
 
 Frames are copied, not moved (the `keep_days` clean-up still owns the originals), and files already on the USB are
 skipped, so re-running only adds what is new. It flushes everything to disk before saying it has finished, so it is then
-safe to unplug. `import_usb_frames.py` skips any date folder it already has, so export finished days: a day exported
-part-way through and imported won't get its later frames on the next import.
+safe to unplug. `import_usb_frames.py --USB` merges a re-exported day into the folder it already has, adding only the
+frames it is missing, but it uploads that whole folder to the annotator, so frames you deleted there from that day
+come back. Exporting finished days avoids that.
 
 **Optional, faster:** export the model to NCNN (an ARM-optimised format) on the Pi and point `weights:` at the
 folder it creates. No code change, roughly 2-3× faster, but check its detections against `best.pt` with

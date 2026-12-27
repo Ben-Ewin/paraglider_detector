@@ -6,6 +6,7 @@ annotator machine and run  `python import_usb_frames.py --USB`  there.
 
     python export_usb_frames.py                         # popup: pick dates, kinds, destination
     python export_usb_frames.py --date 2026-12-21       # one day (popup still asks where to)
+    python export_usb_frames.py --date 2026-12-21 --camera dudley --dest /media/$USER/USB
     python export_usb_frames.py --from 2026-12-20 --to 2026-12-22 --kind hits near_misses \\
                                 --dest /media/$USER/USB  # no popup at all
 
@@ -57,14 +58,25 @@ def folder_date(folder: Path) -> dt.date | None:
         return None
 
 
-def available(kinds: list[str]) -> dict[dt.date, list[Path]]:
-    """Date -> its date folders (one per kind/camera) for the chosen kinds."""
+def available(kinds: list[str], cameras: list[str] | None = None) -> dict[dt.date, list[Path]]:
+    """Date -> its date folders (one per kind/camera) for the chosen kinds and cameras
+    (cameras=None: every camera)."""
     out: dict[dt.date, list[Path]] = {}
     for f in find_date_folders(SOURCE_ROOT):
         d = folder_date(f)
-        if d is not None and rel_key(f).parts[0] in kinds:
-            out.setdefault(d, []).append(f)
+        key = rel_key(f).parts
+        if d is None or len(key) < 3 or key[0] not in kinds:
+            continue
+        if cameras is not None and key[1] not in cameras:
+            continue
+        out.setdefault(d, []).append(f)
     return dict(sorted(out.items()))
+
+
+def cameras_on_device() -> list[str]:
+    """Every camera (location) with frames on this device, e.g. dudley, merewether."""
+    return sorted({rel_key(f).parts[1] for f in find_date_folders(SOURCE_ROOT)
+                   if len(rel_key(f).parts) >= 3})
 
 
 def dest_frames_root(dest: Path) -> Path:
@@ -136,9 +148,9 @@ def popup(kind: str, title: str, msg: str):
     finally:
         root.destroy()
 
-def ask(start: dt.date | None, end: dt.date | None, kinds: list[str],
-        dest: Path | None) -> tuple[dt.date, dt.date, list[str], Path] | None:
-    """One window: date range (with the dates on hand listed), kinds, destination."""
+def ask(start: dt.date | None, end: dt.date | None, kinds: list[str], cameras: list[str] | None,
+        dest: Path | None) -> tuple[dt.date, dt.date, list[str], list[str], Path] | None:
+    """One window: date range (with the dates on hand listed), kinds, cameras, destination."""
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
@@ -204,9 +216,18 @@ def ask(start: dt.date | None, end: dt.date | None, kinds: list[str],
     for i, k in enumerate(KINDS):
         ttk.Checkbutton(kind_frm, text=k, variable=kind_vars[k]).grid(row=0, column=i, padx=(0, 8))
 
+    # Cameras (locations): whichever have frames on this device, so a new site shows up by itself.
+    all_cams = cameras_on_device()
+    ttk.Label(frm, text="Cameras").grid(row=5, column=0, sticky="nw", pady=(8, 0))
+    cam_frm = ttk.Frame(frm)
+    cam_frm.grid(row=5, column=1, columnspan=2, sticky="w", pady=(8, 0))
+    cam_vars = {c: tk.BooleanVar(value=cameras is None or c in cameras) for c in all_cams}
+    for i, c in enumerate(all_cams):
+        ttk.Checkbutton(cam_frm, text=c, variable=cam_vars[c]).grid(row=0, column=i, padx=(0, 8))
+
     dest_var = tk.StringVar(value=str(dest) if dest else "")
-    ttk.Label(frm, text="Copy to").grid(row=5, column=0, sticky="w", pady=(8, 0))
-    ttk.Entry(frm, textvariable=dest_var, width=34).grid(row=5, column=1, columnspan=2,
+    ttk.Label(frm, text="Copy to").grid(row=6, column=0, sticky="w", pady=(8, 0))
+    ttk.Entry(frm, textvariable=dest_var, width=34).grid(row=6, column=1, columnspan=2,
                                                          sticky="w", pady=(8, 0))
 
     def browse():
@@ -215,7 +236,7 @@ def ask(start: dt.date | None, end: dt.date | None, kinds: list[str],
                                     initialdir=str(media if media.is_dir() else Path.home()))
         if p:
             dest_var.set(p)
-    ttk.Button(frm, text="Browse...", command=browse).grid(row=5, column=2, sticky="e", pady=(8, 0))
+    ttk.Button(frm, text="Browse...", command=browse).grid(row=6, column=2, sticky="e", pady=(8, 0))
 
     def on_export():
         try:
@@ -227,6 +248,10 @@ def ask(start: dt.date | None, end: dt.date | None, kinds: list[str],
         if not ks:
             messagebox.showerror("No kinds", "Tick at least one kind.", parent=root)
             return
+        cs = [c for c, v in cam_vars.items() if v.get()]
+        if not cs:
+            messagebox.showerror("No cameras", "Tick at least one camera.", parent=root)
+            return
         if not dest_var.get().strip():
             browse()
             if not dest_var.get().strip():
@@ -235,11 +260,11 @@ def ask(start: dt.date | None, end: dt.date | None, kinds: list[str],
         if not d.is_dir():
             messagebox.showerror("No such folder", f"{d} is not a folder.", parent=root)
             return
-        result.append((a, b, ks, d))
+        result.append((a, b, ks, cs, d))
         root.destroy()
 
     btns = ttk.Frame(frm)
-    btns.grid(row=6, column=0, columnspan=3, sticky="e", pady=(12, 0))
+    btns.grid(row=7, column=0, columnspan=3, sticky="e", pady=(12, 0))
     ttk.Button(btns, text="Cancel", command=root.destroy).grid(row=0, column=0, padx=(0, 6))
     ttk.Button(btns, text="Export", command=on_export).grid(row=0, column=1)
     root.bind("<Return>", lambda _e: on_export())
@@ -259,6 +284,8 @@ def main() -> None:
     ap.add_argument("--to", dest="end", help="last day of a range, YYYY-MM-DD (default: --from)")
     ap.add_argument("--kind", nargs="+", metavar="KIND", choices=KINDS, default=KINDS,
                     help="limit to these kinds (default: all)")
+    ap.add_argument("--camera", nargs="+", metavar="CAMERA",
+                    help="limit to these cameras / locations, e.g. dudley strzelecki (default: all)")
     ap.add_argument("--dest", type=Path,
                     help="where to copy to; with a date given as well, no popup is shown")
     ap.add_argument("--yes", action="store_true", help="don't ask for confirmation")
@@ -271,6 +298,12 @@ def main() -> None:
         ap.error(str(exc))
     if end and not start:
         start = end
+    if args.camera:
+        known = cameras_on_device()
+        unknown = [c for c in args.camera if c not in known]
+        if unknown:
+            ap.error(f"no frames for camera(s) {', '.join(unknown)} on this device; "
+                     f"cameras here: {', '.join(known) or 'none'}")
 
     gui = not (start and args.dest)
     if gui:
@@ -280,21 +313,22 @@ def main() -> None:
             sys.exit("tkinter is not available (needed for the popup). Install it with:\n"
                      "    sudo apt install python3-tk\n"
                      "or give both a date and --dest to run without it.")
-        picked = ask(start, end, args.kind, args.dest)
+        picked = ask(start, end, args.kind, args.camera, args.dest)
         if picked is None:
             print("Export cancelled.")
             return
-        start, end, kinds, dest = picked
+        start, end, kinds, cameras, dest = picked
     else:
-        kinds, dest = args.kind, args.dest
+        kinds, cameras, dest = args.kind, args.camera, args.dest
         if not dest.is_dir():
             sys.exit(f"--dest {dest} is not a folder.")
     start, end = sorted((start, end))
 
-    folders = [f for d, fs in available(kinds).items() if start <= d <= end for f in fs]
+    folders = [f for d, fs in available(kinds, cameras).items() if start <= d <= end for f in fs]
     span = start.isoformat() if start == end else f"{start} to {end}"
+    cams = ", ".join(cameras) if cameras else "all cameras"
     if not folders:
-        msg = f"No frames for {span} ({', '.join(kinds)}) under {SOURCE_ROOT}."
+        msg = f"No frames for {span} ({', '.join(kinds)}; {cams}) under {SOURCE_ROOT}."
         print(msg)
         if gui:
             popup("showwarning", "Nothing to export", msg)
@@ -312,7 +346,7 @@ def main() -> None:
 
     free = shutil.disk_usage(dest).free
     lines = [f"Copy {len(todo)} file(s), {fmt_size(total)}, for {span}",
-             f"({len(folders)} camera-day folder(s): {', '.join(kinds)})",
+             f"({len(folders)} camera-day folder(s): {', '.join(kinds)}; {cams})",
              f"into {dest_root}", "",
              f"Free space there: {fmt_size(free)}."]
     if total > free:
