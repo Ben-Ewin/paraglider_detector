@@ -155,7 +155,11 @@ def move_from_usb(include_today: bool = False) -> None:
     root = tk.Tk()
     root.withdraw()
 
-    source_str = filedialog.askdirectory(title="Select the 'frames' folder on the USB")
+    # Start where USBs are mounted (/media/<user>), as export_usb_frames.py does.
+    media = Path("/media") / Path.home().name
+    source_str = filedialog.askdirectory(
+        title="Select the 'frames' folder on the USB",
+        initialdir=str(media if media.is_dir() else Path.home()))
     if not source_str:
         print("USB step cancelled - no folder picked.")
         return
