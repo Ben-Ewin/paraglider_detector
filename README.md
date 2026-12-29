@@ -233,6 +233,7 @@ if the picker is missing).
 python import_usb_frames.py --USB                      # USB → move → upload → auto-label → Review (the full run)
 python import_usb_frames.py                            # upload + auto-label what's already in data/feed/frames
 python import_usb_frames.py --kind hits near_misses    # skip the big negatives pile (review only what matters)
+python import_usb_frames.py --date 2026-12-29 --camera dudley merewether   # only those days/cameras (either flag works alone)
 python import_usb_frames.py --no-label                 # just upload; label later in the app
 python import_usb_frames.py --no-upload --conf 0.55    # only (re-)label the current Unassigned batches, at 55%
 python import_usb_frames.py --include-today            # also import today's folder (see below)

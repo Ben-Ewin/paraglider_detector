@@ -8,6 +8,8 @@ Two steps, controlled by one flag:
                                           #    frames into data/feed/frames
                                           # 2) then upload to the annotator
     python import_usb_frames.py           # just 2) upload to the annotator
+    python import_usb_frames.py --date 2026-12-29 --camera dudley merewether
+                                          # just 2), for those folders only
 
 The "upload" adds every date folder under data/feed/frames to the annotator as a
 batch, skipping anything already in the app. It talks to the running app over
@@ -361,23 +363,32 @@ def render_upload(done: int, total: int, imported: int, start: float, msg: str,
 
 def upload_to_annotator(base: str, slug: str, kinds: list[str] | None,
                         include_today: bool = False,
-                        only: list[Path] | None = None) -> list[str]:
+                        only: list[Path] | None = None,
+                        dates: list[str] | None = None,
+                        cameras: list[str] | None = None) -> list[str]:
     """Add date folders to the annotator as batches; returns the ids of new batches.
 
     With `only` (the folders the --USB step just filled), just those are uploaded.
     Without it, every date folder under DEST_ROOT is - which also re-adds any frames
     you deleted from the app, since it only remembers what it currently holds.
+    `kinds`, `dates` and `cameras` each narrow the folders further.
     """
     folders = sorted(only) if only is not None else find_date_folders(DEST_ROOT)
     new_batches: list[str] = []
     if kinds:
         folders = [f for f in folders if rel_key(f).parts[0] in kinds]
+    if dates:
+        folders = [f for f in folders if f.name in dates]
+    if cameras:
+        folders = [f for f in folders if f.parent.name in cameras]
     folders, held = drop_today(folders, include_today)
     if held:
         print(f"Holding back today's folder ({date.today().isoformat()}): still being "
               f"written. Re-run after 9pm, or use --include-today.")
     if not folders:
-        where = f"{DEST_ROOT}" + (f" (kinds: {', '.join(kinds)})" if kinds else "")
+        limits = "; ".join(f"{label}: {', '.join(vals)}" for label, vals in
+                           (("kinds", kinds), ("dates", dates), ("cameras", cameras)) if vals)
+        where = f"{DEST_ROOT}" + (f" ({limits})" if limits else "")
         print(f"No complete date folders to upload under {where}.")
         return new_batches
 
@@ -551,6 +562,12 @@ def main() -> None:
     ap.add_argument("--kind", nargs="+", metavar="KIND",
                     choices=["hits", "near_misses", "negatives"],
                     help="limit the upload to these kinds (default: all)")
+    ap.add_argument("--date", nargs="+", metavar="YYYY-MM-DD",
+                    help="limit the upload to these dates, and auto-label only the "
+                         "batches it creates (default: all)")
+    ap.add_argument("--camera", nargs="+", metavar="CAMERA",
+                    help="limit the upload to these cameras, e.g. dudley merewether, and "
+                         "auto-label only the batches it creates (default: all)")
     ap.add_argument("--no-label", dest="label", action="store_false",
                     help="only upload; don't auto-label or send to Review")
     ap.add_argument("--no-upload", dest="upload", action="store_false",
@@ -565,6 +582,12 @@ def main() -> None:
     ap.add_argument("--imgsz", default=IMGSZ, type=int,
                     help=f"inference image size for auto-label (default: {IMGSZ})")
     args = ap.parse_args()
+    for d in args.date or []:
+        if not DATE_RE.match(d):
+            ap.error(f"--date: '{d}' is not a date like 2026-12-29")
+    targeted = bool(args.date or args.camera)
+    if targeted and not args.upload:
+        ap.error("--date/--camera choose what to upload, so they can't be used with --no-upload")
 
     base = args.app_url.rstrip("/")
     filled = None  # without --USB: work from everything in data/feed/frames
@@ -581,11 +604,12 @@ def main() -> None:
         return
     new_batches = None
     if args.upload:
-        new_batches = upload_to_annotator(base, slug, args.kind, args.include_today, only=filled)
+        new_batches = upload_to_annotator(base, slug, args.kind, args.include_today, only=filled,
+                                          dates=args.date, cameras=args.camera)
     if args.label:
-        # After a --USB upload, label only the batches it created; otherwise every
+        # After a --USB or --date/--camera upload, label only the batches it created; otherwise every
         # unlabelled batch in the app (the --no-upload / plain-upload behaviour).
-        only = new_batches if (args.usb and new_batches is not None) else None
+        only = new_batches if ((args.usb or targeted) and new_batches is not None) else None
         autolabel_batches(base, slug, args.weights, args.imgsz, args.conf, only=only)
 
 
